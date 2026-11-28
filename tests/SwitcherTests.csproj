@@ -9,9 +9,13 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\AppPaths.cs" Link="AppPaths.cs" />
+    <Compile Include="..\SettingsBackup.cs" Link="SettingsBackup.cs" />
+    <Compile Include="..\MonitorModelLibrary.cs" Link="MonitorModelLibrary.cs" />
+    <Compile Include="..\MonitorModelDialogs.cs" Link="MonitorModelDialogs.cs" />
     <Compile Include="..\MonitorCommunicationLog.cs" Link="MonitorCommunicationLog.cs" />
     <Compile Include="..\InputValue.cs" Link="InputValue.cs" />
     <Compile Include="..\MonitorProfiles.cs" Link="MonitorProfiles.cs" />
+    <Compile Include="..\DdcControlDatabase.cs" Link="DdcControlDatabase.cs" />
     <Compile Include="..\InputTesting.cs" Link="InputTesting.cs" />
     <Compile Include="..\InputTestDialog.cs" Link="InputTestDialog.cs" />
     <Compile Include="..\DialogLayout.cs" Link="DialogLayout.cs" />

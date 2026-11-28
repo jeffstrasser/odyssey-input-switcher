@@ -1,7 +1,9 @@
 using System.Runtime.InteropServices;
 using System.Diagnostics;
+using System.Formats.Tar;
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using ConnectedDisplayInputSelector;
 
@@ -104,8 +106,89 @@ void Check(bool passed, string description)
     if (!passed)
         throw new Exception("FAIL: " + description);
 }
+if (args is ["--verify-model-database", var cacheDirectory])
+{
+    var official = DdcControlDatabase.LoadAsync(cacheDirectory, CancellationToken.None).GetAwaiter().GetResult();
+    Check(official.Match(@"\\?\DISPLAY#DELA19B#path").First().Profile.Inputs.Select(input => input.Value)
+        .SequenceEqual(["0x110F", "0x1111", "0x1112"]), "Official Dell alias retains the model-specific 16-bit writes");
+    Check(official.Match(@"\\?\DISPLAY#ACR06B1#path").First().Profile.Inputs.Select(input => input.Name)
+        .SequenceEqual(["DP-1", "DP-2", "HDMI-1"]), "Official Acer profile resolves option labels");
+    Check(official.Match(@"\\?\DISPLAY#DELA198#path").Count == 0 &&
+        official.Match(@"\\?\DISPLAY#SAM773D#path").Count == 0, "Official release does not infer unavailable mappings");
+    Console.WriteLine($"PASS: {assertions} official database checks.");
+    return;
+}
+
+DdcControlDatabase FixtureDatabase()
+{
+    using var archive = new MemoryStream();
+    using (var gzip = new GZipStream(archive, CompressionLevel.Fastest, leaveOpen: true))
+    using (var tar = new TarWriter(gzip))
+    {
+        void Write(string file, string xml)
+        {
+            using var data = new MemoryStream(Encoding.UTF8.GetBytes(xml));
+            tar.WriteEntry(new UstarTarEntry(TarEntryType.RegularFile, "fixture/db/" + file) { DataStream = data });
+        }
+        Write("options.xml", """<options><group><control id="inputsource"><value id="hdmi1" name="HDMI-1"/></control></group></options>""");
+        Write("monitor/DEL2000.xml", """
+            <monitor name="Dell Example (HDMI-1)">
+              <caps add="(vcp(60(11 12)))"/>
+              <controls><control id="inputsource" address="0x60">
+                <value value="0x1111" id="hdmi1"/><value value="18" id="unknown"/>
+              </control></controls>
+            </monitor>
+            """);
+        Write("monitor/DEL1000.xml", """
+            <monitor name="Dell Example (DP)"><caps remove="(vcp(14(60)))"/><include file="DEL2000"/></monitor>
+            """);
+        Write("monitor/DEL1001.xml", """
+            <monitor name="Dell Example (HDMI-2)">
+              <controls><control id="inputsource" address="96">
+                <value value="18" name="HDMI-1"/><value value="0x1111" name="Input 1"/>
+              </control></controls>
+            </monitor>
+            """);
+        Write("monitor/DEL2001.xml", """
+            <monitor name="Dell Example (DVI)">
+              <caps remove="(vcp(14(60) 60))"/><include file="DEL2000"/>
+            </monitor>
+            """);
+        Write("monitor/DEL2002.xml", """<monitor name="Dell Different"><include file="VESA"/></monitor>""");
+        Write("monitor/VESA.xml", """
+            <monitor name="VESA"><controls><control address="0x60"><value value="17"/></control></controls></monitor>
+            """);
+        Write("monitor/SAM2000.xml", """<monitor name="Dell Example (VGA)"><include file="DEL2000"/></monitor>""");
+    }
+    archive.Position = 0;
+    return DdcControlDatabase.Read(archive);
+}
+
+static void SelectManualInputs(Form settings)
+{
+    var tabs = settings.Controls.OfType<TabControl>().Single();
+    tabs.SelectedIndex = 1;
+    tabs.SelectedTab!.Controls.OfType<TabControl>().Single().SelectedIndex = 1;
+}
+
 if (args.Contains("--daily-updates-only") || args.Contains("--layout-only"))
     goto UiTests;
+var modelCatalog = FixtureDatabase();
+const string DatabaseDisplay = @"\\?\DISPLAY#DEL2000#test-path";
+var matchedProfiles = modelCatalog.Match(DatabaseDisplay);
+Check(matchedProfiles.Select(item => item.Id).SequenceEqual(["DEL2000", "DEL1001"]),
+    "Exact model wins over lexical ordering, equivalent aliases collapse, and another named mapping remains selectable");
+Check(matchedProfiles[0].Profile.Inputs.Select(input => (input.Name, input.Value))
+    .SequenceEqual([("HDMI-1", "0x1111"), ("Input 1", "0x0012")]) &&
+    matchedProfiles[0].Profile is { Configured: false, CanSwitch: true },
+    "Database mapping uses explicit hex and decimal commands, with option labels or numbered unknown ports");
+Check(modelCatalog.Match(@"\\?\display#del1000#another-path").First().Id == "DEL1000" &&
+    modelCatalog.Match(@"\\?\DISPLAY#DEL2001#path").Count == 0 &&
+    modelCatalog.Match(@"\\?\DISPLAY#DEL2002#path").Count == 0 &&
+    modelCatalog.Match(@"\\?\DISPLAY#DEL2003#path").Count == 0 &&
+    modelCatalog.Match(@"\\?\DISPLAY#SAM2000#path").Count == 0 &&
+    modelCatalog.Match("DEL2000").Count == 0,
+    "Only exact identities and explicit model aliases qualify; removals, templates and fuzzy matches are not used");
 Check(StartupRegistration.MatchesCommand("\"C:\\Apps\\OdysseyInputSwitcher.exe\" --tray",
     @"C:\Apps\ConnectedDisplayInputSelector.exe", legacyName: true) &&
     !StartupRegistration.MatchesCommand("\"C:\\Other\\OdysseyInputSwitcher.exe\" --tray",
@@ -291,6 +374,22 @@ try
         ImmediateDelay).GetAwaiter().GetResult();
     Check(inquiry.Advertised?.Inputs.Count == 2 && workingConnection.CapabilityReads == 3 &&
         workingConnection.Writes == 0, "Explicit inquiry retries transient capability failures without any writes");
+    workingConnection = new ScriptedInputMonitor { CurrentValue = 15, CapabilityFailuresRemaining = 3 };
+    inquiry = InputTesting.QueryAsync(workingConnection, () => true, CancellationToken.None,
+        ImmediateDelay).GetAwaiter().GetResult();
+    Check(inquiry.Advertised is null && inquiry.Current == 15 &&
+        inquiry.Summary().Contains("Advertised inputs: unavailable") &&
+        inquiry.Summary().Contains("Current input reported: 0x000F") &&
+        inquiry.Diagnostics.Any(line => line.Contains("Capabilities read 3/3")) && workingConnection.Writes == 0,
+        "Capability failure is reported separately from a successful current-input read without sending writes");
+    workingConnection = new ScriptedInputMonitor { ReadFailuresRemaining = 3 };
+    inquiry = InputTesting.QueryAsync(workingConnection, () => true, CancellationToken.None,
+        ImmediateDelay).GetAwaiter().GetResult();
+    Check(inquiry.Advertised?.Inputs.Count == 3 && inquiry.Current is null &&
+        inquiry.Summary().Contains("Advertised inputs (unverified): 0x0005, 0x0006, 0x000F") &&
+        inquiry.Summary().Contains("Current input: unavailable") &&
+        inquiry.Diagnostics.Any(line => line.Contains("Input read 3/3")) && workingConnection.Writes == 0,
+        "Current-input read failures remain visible even when advertised candidate inquiry succeeds");
     session = InputTesting.Create("device-a", testProfile, ["a"]);
     workingConnection = new ScriptedInputMonitor { CurrentValue = 5 };
     InputTesting.RunAsync(session, 0, workingConnection, () => true, Persist,
@@ -465,12 +564,16 @@ var discoveredInputs = MonitorProfiles.Discover(capabilityMonitor);
 Check(discoveredInputs.Inputs.Select(input => input.Value).SequenceEqual(
     ["0x000F", "0x0010", "0x0011", "0x0012", "0x0099"]) &&
     discoveredInputs.Inputs.Select(input => input.Name).SequenceEqual(
-    ["Input 0x000F", "Input 0x0010", "Input 0x0011", "Input 0x0012", "Input 0x0099"]) &&
+    ["Input 1", "Input 2", "Input 3", "Input 4", "Input 5"]) &&
     !discoveredInputs.Configured && discoveredInputs.Source == InputConfigurationSource.Advertised,
     "Advertised values retain neutral numeric names and unreviewed provenance instead of assumed physical port mappings");
 Check(MonitorProfiles.FromCapabilities("(vcp(60(05 06)))").Inputs.Select(input => input.Name)
-    .SequenceEqual(["Input 0x0005", "Input 0x0006"]),
+    .SequenceEqual(["Input 1", "Input 2"]),
     "Odyssey custom HDMI values cannot be mislabeled as confirmed Composite inputs");
+var numberedInputs = InputTesting.MergeInquiry(MonitorProfiles.FromCapabilities("(vcp(60(0F)))"),
+    MonitorProfiles.FromCapabilities("(vcp(60(05 06)))"));
+Check(numberedInputs.Inputs.Select(input => input.Name).SequenceEqual(["Input 1", "Input 2", "Input 3"]),
+    "New queried values receive distinct neutral numbered names without replacing existing input names");
 Check(capabilityMonitor.Reads == 1 && capabilityMonitor.Writes == 0,
     "First-run capability discovery performs exactly one read and no input writes");
 foreach (string invalid in new[]
@@ -1084,17 +1187,16 @@ var layoutThread = new Thread(() =>
             list.Items.Add(returning);
             list.SelectedIndex = 0;
             typeof(MainForm).GetField("busy", flags)!.SetValue(rememberedForm, false);
-            ((Task)typeof(MainForm).GetMethod("PrepareMonitorProfileAsync", flags)!
-                .Invoke(rememberedForm, null)!).GetAwaiter().GetResult();
+            typeof(MainForm).GetMethod("PrepareMonitorProfile", flags)!.Invoke(rememberedForm, [false]);
             Check(((Button[])typeof(MainForm).GetField("switches", flags)!.GetValue(rememberedForm)!).Length == 5 &&
                 !rememberedForm.Visible,
                 "Reconnected monitor loads its saved UI without discovery or setup prompts");
-            rememberedForm.CompleteMonitorSetup(setupOptions, DialogResult.Cancel, -1);
+            rememberedForm.CompleteMonitorSetup(DialogResult.Cancel, -1);
             var skipped = JsonSerializer.Deserialize<Preferences>(
                 File.ReadAllText(Path.Combine(setupDirectory, "preferences.json")))!;
             Check(skipped.MonitorSetupCompleted && skipped.DefaultMonitorId is null,
                 "Skipping first setup persists completion without silently choosing a default");
-            rememberedForm.CompleteMonitorSetup(setupOptions, DialogResult.OK, 0);
+            rememberedForm.CompleteMonitorSetup(DialogResult.OK, 0);
             var persisted = JsonSerializer.Deserialize<Preferences>(
                 File.ReadAllText(Path.Combine(setupDirectory, "preferences.json")))!;
             Check(persisted.DefaultMonitorId == "monitor-a" && persisted.MonitorSetupCompleted &&
@@ -1121,9 +1223,7 @@ var layoutThread = new Thread(() =>
             var detected = new NativeMonitor(0, "New display", "New display", "direct-monitor");
             directInventory.Monitors.Add(detected);
             typeof(MainForm).GetField("inventory", flags)!.SetValue(direct, directInventory);
-            var discoveryCache = (Dictionary<NativeMonitor, MonitorProfileDiscovery>)
-                typeof(MainForm).GetField("connectionProfiles", flags)!.GetValue(direct)!;
-            discoveryCache[detected] = new(MonitorProfiles.FromCapabilities("(vcp(60(05 06)))"), false, null);
+            typeof(MainForm).GetField("defaultSetupPending", flags)!.SetValue(direct, true);
             typeof(MainForm).GetField("stale", flags)!.SetValue(direct, false);
             var list = (ComboBox)typeof(MainForm).GetField("monitors", flags)!.GetValue(direct)!;
             list.Items.Add(detected);
@@ -1132,29 +1232,363 @@ var layoutThread = new Thread(() =>
             Check(!settings.Visible && !direct.Visible, "New-monitor setup never opens windows during tray-only startup");
             typeof(MainForm).GetMethod("ShowMainWindow", flags)!.Invoke(direct, null);
             var tabs = settings.Controls.OfType<TabControl>().Single();
-            Check(settings.Visible && tabs.SelectedIndex == 1 && list.SelectedItem == detected &&
+            Check(settings.Visible && tabs.SelectedIndex == 0 && list.SelectedItem == detected &&
                 settings.Controls.OfType<ComboBox>().Single().SelectedItem == detected,
-                "Opening the app takes first-time monitor setup directly to its selected Inputs screen without intermediary directions");
-            var offered = (HashSet<string>)typeof(MainForm).GetField("offeredMonitors", flags)!.GetValue(direct)!;
+                "First-time onboarding opens General only, without starting manual input setup");
             settings.Hide();
             typeof(MainForm).GetMethod("PresentMonitorSetup", flags)!.Invoke(direct, null);
-            Check(!settings.Visible && offered.Contains("direct-monitor"),
+            Check(!settings.Visible,
                 "An unfinished setup is not repeatedly reopened on every refresh within the same session");
-            var development = tabs.TabPages[2].Controls.OfType<TabControl>().Single().TabPages[1];
+            var advancedSections = tabs.TabPages[1].Controls.OfType<TabControl>().Single();
+            TabPage FindSection(string text) => advancedSections.TabPages.Cast<TabPage>().Single(tab => tab.Text == text);
+            var development = FindSection("Development");
+            var manual = FindSection("Manual inputs");
+            var diagnostic = FindSection("Diagnostics");
             Check(development.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<Label>()
                     .Any(label => label.Text == "For development purposes only") &&
-                tabs.TabPages[1].Controls.OfType<TableLayoutPanel>().Single()
+                manual.Controls.OfType<TableLayoutPanel>().Single()
                     .Controls.OfType<TableLayoutPanel>().SelectMany(panel => panel.Controls.OfType<Button>())
                     .All(button => button.Text != "Use working Odyssey values"),
-                "The Odyssey preset is absent from ordinary Inputs and clearly labeled for development in Advanced");
-            var advancedSections = tabs.TabPages[2].Controls.OfType<TabControl>().Single();
-            advancedSections.SelectedIndex = 1;
-            typeof(MainForm).GetMethod("ShowAdvanced", flags)!.Invoke(direct, [2]);
-            Check(tabs.SelectedIndex == 2 && advancedSections.SelectedIndex == 0,
-                "Error details and the Advanced menu open Diagnostics even after visiting Development");
-            typeof(MainForm).GetMethod("ShowAdvanced", flags)!.Invoke(direct, [1]);
-            Check(settings.Visible && tabs.SelectedIndex == 1,
+                "The Odyssey preset is absent from Manual inputs and isolated under Development");
+            advancedSections.SelectedTab = development;
+            typeof(MainForm).GetMethod("ShowSettings", flags)!.Invoke(direct, [diagnostic]);
+            Check(tabs.SelectedIndex == 1 && advancedSections.SelectedTab == diagnostic,
+                "Error details can open Diagnostics even after visiting Development");
+            typeof(MainForm).GetMethod("ShowSettings", flags)!.Invoke(direct, [manual]);
+            Check(settings.Visible && advancedSections.SelectedTab == manual,
                 "Reopening an already-visible Settings window changes sections without a duplicate-show exception");
+        }
+        var catalogFlags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        string catalogDirectory = Path.Combine(placementDirectory, "model-profiles");
+        string modelIdentity = @"\\?\DISPLAY#DEL2000#test-path";
+        int unexpectedQueries = 0;
+        using (var catalogForm = new MainForm(startInTray: true, settingsDirectory: catalogDirectory,
+            queryInputs: (_, _, _) => { unexpectedQueries++; throw new InvalidOperationException("Unexpected inquiry."); }))
+        {
+            object Field(string name) => typeof(MainForm).GetField(name, catalogFlags)!.GetValue(catalogForm)!;
+            void Set(string name, object? value) => typeof(MainForm).GetField(name, catalogFlags)!.SetValue(catalogForm, value);
+            var detectedInventory = new MonitorInventory();
+            var supported = new NativeMonitor(0, "Test monitor", "Test monitor", modelIdentity);
+            const string unmatchedId = @"\\?\DISPLAY#DELAAAA#unmatched";
+            var unmatched = new NativeMonitor(0, "Unmatched", "Unmatched", unmatchedId);
+            var g93sd = new NativeMonitor(0, "G93SD", "G93SD", @"\\?\DISPLAY#SAM773D#g93sd");
+            detectedInventory.Monitors.AddRange([supported, unmatched, g93sd]);
+            Set("inventory", detectedInventory);
+            Set("modelDatabase", FixtureDatabase());
+            Set("databaseAttempted", true);
+            Set("initializationQueued", true);
+            Set("stale", false);
+            var selector = (ComboBox)Field("monitors");
+            ((MonitorCommunicationLog)Field("communicationLog")).Enabled = true;
+            selector.Items.AddRange([supported, unmatched, g93sd]);
+            selector.SelectedIndex = 0;
+            string path = Path.Combine(catalogDirectory, "monitor-profiles.json");
+            Check(((MonitorProfile)Field("activeProfile")).DatabaseProfileId == "DEL2000" &&
+                ((Button[])Field("switches")).All(button => button.Enabled) &&
+                ((ToolStripMenuItem[])Field("trayInputs")).All(item => item.Enabled) &&
+                !File.Exists(path),
+                "The default database mapping enables main and tray switching without saving a synthetic user profile");
+            var modelTab = (TabPage)Field("modelProfilesTab");
+            typeof(MainForm).GetMethod("ShowSettings", catalogFlags)!.Invoke(catalogForm, [modelTab]);
+            var choices = (ComboBox)Field("modelProfileChoice");
+            var apply = (Button)Field("applyModelProfile");
+            Check(choices.Items.Count == 2 && !apply.Enabled, "The exact profile is already active and alternatives are exposed");
+            choices.SelectedIndex = 1;
+            Check(((MonitorProfile)Field("activeProfile")).DatabaseProfileId == "DEL2000",
+                "Browsing database profiles doesn't change the active mapping");
+            apply.PerformClick();
+            var saved = MonitorProfiles.Load(path);
+            Check(saved[modelIdentity].DatabaseProfileId == "DEL1001" &&
+                ((MonitorProfile)Field("activeProfile")).DatabaseProfileId == "DEL1001",
+                "Explicitly choosing an alternative changes the active mapping and persists it");
+            var settingsSelector = ((Form)Field("advanced")).Controls.OfType<ComboBox>().Single();
+            settingsSelector.SelectedIndex = 1;
+            Check(((Button[])Field("switches")).Length == 0 && choices.Items.Count == 0 &&
+                ((Label)Field("modelProfileStatus")).Text.Contains("No input mapping") &&
+                ((Button)Field("browseModels")).Enabled,
+                "A monitor missing from the catalog has no guessed switches and offers the model browser");
+            string customPath = Path.Combine(catalogDirectory, MonitorModelLibrary.FileName);
+            var customMapping = new MonitorProfile
+            {
+                Source = InputConfigurationSource.UserConfigured,
+                Inputs = [new() { Id = "my-hdmi", Name = "My HDMI", Value = "17" }]
+            };
+            File.WriteAllText(customPath, JsonSerializer.Serialize(new[]
+            {
+                new MonitorModelEntry("Dell", "Z Custom Display", customMapping),
+                new MonitorModelEntry("Zenith", "Custom Panel", customMapping)
+            }));
+            var catalogEntries = MonitorModelLibrary.Browse(FixtureDatabase(), MonitorModelLibrary.Load(customPath));
+            Check(catalogEntries.Select(item => item.Manufacturer).Distinct().Take(2).SequenceEqual(["Dell", "Zenith"]) &&
+                catalogEntries.Where(item => item.Manufacturer == "Dell").First().Custom &&
+                catalogEntries.Any(item => item.Manufacturer == "Samsung" && item.Model.Contains("G93SD")) &&
+                !catalogEntries.Any(item => item.Model.Contains("DEL2002")),
+                "The browser lists custom manufacturers and models first, includes the built-in profile, and skips unusable mappings");
+            Check(MonitorModelLibrary.Browse(null, MonitorModelLibrary.Load(customPath)).Count(item => item.Custom) == 2,
+                "Custom models remain available without the downloaded database");
+            typeof(MainForm).GetMethod("ApplyModelMapping", catalogFlags)!.Invoke(catalogForm,
+                [unmatched, catalogEntries.First(item => !item.Custom && item.Manufacturer == "Dell").Profile]);
+            Check(MonitorProfiles.Load(path)[unmatchedId].Source == InputConfigurationSource.ModelDatabase &&
+                ((Button[])Field("switches")).Any(button => button.Enabled),
+                "An explicitly selected catalog model is saved for the unrecognized display without testing or switching");
+            ((Button)Field("configureManually")).PerformClick();
+            Check(((TabControl)Field("advancedTabs")).SelectedTab == (TabPage)Field("manualInputsTab"),
+                "Unrecognized monitors can open the manual editor directly from model profiles");
+            var grid = (DataGridView)Field("profileGrid");
+            grid.Rows.Clear();
+            grid.Rows.Add("My HDMI", "17", true);
+            ((CheckBox)Field("reviewInputs")).Checked = true;
+            catalogForm.SaveMonitorProfile();
+            saved = MonitorProfiles.Load(path);
+            Check(saved[unmatchedId].Configured && saved[unmatchedId].Inputs.Single().Name == "My HDMI",
+                "An unrecognized monitor's manual mapping is saved under its Windows identity");
+            Set("modelDatabase", null);
+            Set("databaseStatus", "ddccontrol-db is unavailable.");
+            Set("profiles", saved);
+            settingsSelector.SelectedIndex = 0;
+            Check(((MonitorProfile)Field("activeProfile")).DatabaseProfileId == "DEL1001" &&
+                ((Label)Field("modelProfileStatus")).Text.Contains("unavailable"),
+                "A saved alternative remains active if the database is unavailable");
+            selector.SelectedIndex = 2;
+            var builtIn = (MonitorProfile)Field("activeProfile");
+            Check(builtIn.Source == InputConfigurationSource.BuiltInModel &&
+                builtIn.Inputs.Select(input => input.Value).SequenceEqual(["0x0F", "0x05", "0x06"]) &&
+                choices.Items.Count == 1 && ((Button[])Field("switches")).All(button => button.Enabled) &&
+                ((ToolStripMenuItem[])Field("trayInputs")).All(item => item.Enabled),
+                "The G93SD receives an exact built-in mapping in both switching surfaces, even offline");
+            Set("modelDatabase", FixtureDatabase());
+            selector.SelectedIndex = 1;
+            Check(((MonitorProfile)Field("activeProfile")).Inputs.Single().Name == "My HDMI",
+                "Returning to the unrecognized monitor reuses its local mapping");
+            saved[modelIdentity] = setupProfile;
+            selector.SelectedIndex = 0;
+            Check(ReferenceEquals(Field("activeProfile"), setupProfile),
+                "A manually saved profile wins over the default database match");
+            Check(unexpectedQueries == 0 && !File.Exists(((MonitorCommunicationLog)Field("communicationLog")).FilePath),
+                "Monitor and profile selection issue no DDC/CI reads or writes even with communication logging enabled");
+            string preferencesPath = Path.Combine(catalogDirectory, "preferences.json");
+            File.WriteAllText(preferencesPath, """{"SuppressSwitchConfirmation":true}""");
+            File.WriteAllText(Path.Combine(catalogDirectory, "ddccontrol-db-20261026.tar.gz"), "not user settings");
+            string backup = Path.Combine(placementDirectory, "settings-backup.zip");
+            SettingsBackup.Export(catalogDirectory, backup);
+            Reject<InvalidOperationException>(() => SettingsBackup.Export(
+                Path.Combine(placementDirectory, "missing-settings"), backup),
+                "An empty export fails without replacing a valid backup");
+            using var exported = ZipFile.OpenRead(backup);
+            Check(exported.Entries.Select(item => item.FullName).Order()
+                .SequenceEqual([MonitorModelLibrary.FileName, "monitor-profiles.json", "preferences.json"]) &&
+                exported.Entries.All(item =>
+                {
+                    using var reader = new StreamReader(item.Open());
+                    return reader.ReadToEnd() == File.ReadAllText(Path.Combine(catalogDirectory, item.FullName));
+                }), "Backup copies saved settings exactly without including the downloaded database or test data");
+        }
+        int automaticQueries = 0, automaticDialogs = 0;
+        string automaticDirectory = Path.Combine(placementDirectory, "automatic-input-setup");
+        using (var automatic = new MainForm(startInTray: true, settingsDirectory: automaticDirectory,
+            queryInputs: (monitor, current, cancellation) =>
+            {
+                automaticQueries++;
+                return Task.FromResult(new MonitorInputInquiry(
+                    MonitorProfiles.FromCapabilities("(vcp(60(05 06)))"), 15, []));
+            },
+            showInputTests: (dialog, owner) =>
+            {
+                automaticDialogs++;
+                var list = dialog.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<ListBox>().Single();
+                Check(list.Items.Count == 3,
+                    "Guided setup includes every distinct existing and advertised input");
+                if (automaticDialogs == 1)
+                {
+                    var fields = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                    var session = (InputTestSession)typeof(InputTestDialog).GetField("session", fields)!.GetValue(dialog)!;
+                    var baseline = (MonitorProfile)typeof(InputTestDialog).GetField("baseline", fields)!.GetValue(dialog)!;
+                    var persist = (Action)typeof(InputTestDialog).GetField("persist", fields)!.GetValue(dialog)!;
+                    var save = (Action<MonitorProfile>)typeof(InputTestDialog).GetField("saveValidated", fields)!.GetValue(dialog)!;
+                    foreach (var result in new[] { (Value: 5u, Worked: true), (Value: 6u, Worked: false) })
+                    {
+                        var candidate = session.Candidates.Single(candidate =>
+                            InputValue.TryParse(candidate.Input.Value, out uint value) && value == result.Value);
+                        candidate.Attempts.Add(new InputTestAttempt
+                        {
+                            Value = result.Value, Before = result.Worked ? 15u : 5u, After = 5,
+                            WriteAttempted = true, WriteAccepted = true, Outcome = InputTestOutcome.Inconclusive
+                        });
+                        InputTesting.Confirm(candidate, result.Worked, candidate.Input.Name);
+                        persist();
+                        save(InputTesting.ValidatedConfiguration(session, baseline));
+                    }
+                }
+                return DialogResult.Cancel;
+            }))
+        {
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            typeof(MainForm).GetField("initializationQueued", flags)!.SetValue(automatic, true);
+            typeof(MainForm).GetField("stale", flags)!.SetValue(automatic, false);
+            typeof(MainForm).GetField("busy", flags)!.SetValue(automatic, true);
+            var detectedInventory = new MonitorInventory();
+            var otherDisplay = new NativeMonitor(0, "Other display", "Other display", "other-display");
+            var newDisplay = new NativeMonitor(0, "New display", "New display", "automatic-display");
+            detectedInventory.Monitors.AddRange([otherDisplay, newDisplay]);
+            typeof(MainForm).GetField("inventory", flags)!.SetValue(automatic, detectedInventory);
+            var rememberedProfiles = (Dictionary<string, MonitorProfile>)
+                typeof(MainForm).GetField("profiles", flags)!.GetValue(automatic)!;
+            rememberedProfiles["automatic-display"] = MonitorProfiles.FromCapabilities("(vcp(60(0F)))");
+            var selector = (ComboBox)typeof(MainForm).GetField("monitors", flags)!.GetValue(automatic)!;
+            selector.Items.AddRange([otherDisplay, newDisplay]);
+            selector.SelectedIndex = 1;
+            typeof(MainForm).GetField("busy", flags)!.SetValue(automatic, false);
+            typeof(MainForm).GetMethod("PrepareMonitorProfile", flags)!.Invoke(automatic, [false]);
+            var window = (Form)typeof(MainForm).GetField("advanced", flags)!.GetValue(automatic)!;
+            var manualTab = (TabPage)typeof(MainForm).GetField("manualInputsTab", flags)!.GetValue(automatic)!;
+            typeof(MainForm).GetMethod("ShowSettings", flags)!.Invoke(automatic, [manualTab]);
+            var commitSelection = typeof(ComboBox).GetMethod("OnSelectionChangeCommitted", flags)!;
+            commitSelection.Invoke(selector, [EventArgs.Empty]);
+            Check(automaticQueries == 0 && automaticDialogs == 0 && selector.SelectedItem == newDisplay,
+                "First user dropdown selection neither queries nor launches validation");
+            var settingsSelector = window.Controls.OfType<ComboBox>().Single();
+            commitSelection.Invoke(settingsSelector, [EventArgs.Empty]);
+            Check(automaticQueries == 0 && automaticDialogs == 0,
+                "Changing monitor selection in Settings also does not query");
+            var buttons = manualTab
+                .Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<TableLayoutPanel>()
+                .SelectMany(panel => panel.Controls.OfType<Button>()).ToArray();
+            Check(buttons.Count(button => button.Text == "Query and validate inputs...") == 1 &&
+                buttons.All(button => button.Text != "Query monitor" && button.Text != "Test inputs..."),
+                "Inputs exposes one query-and-validation experience rather than separate query and test actions");
+            buttons.Single(button => button.Text == "Query and validate inputs...").PerformClick();
+            var savedInputs = MonitorProfiles.Load(Path.Combine(automaticDirectory, "monitor-profiles.json"))["automatic-display"];
+            var recoveryFile = Directory.GetFiles(Path.Combine(automaticDirectory, "profile-recovery")).Single();
+            var originalInputs = JsonSerializer.Deserialize<MonitorProfile>(File.ReadAllText(recoveryFile))!;
+            Check(automaticQueries == 1 && savedInputs.Configured &&
+                savedInputs.Inputs.Select(input => input.Value).SequenceEqual(["0x0005"]) &&
+                originalInputs.Inputs.Select(input => input.Value).SequenceEqual(["0x000F"]),
+                "Guided answers persist only confirmed inputs, remove failures, and retain the pre-session profile for recovery");
+            buttons.Single(button => button.Text == "Resume input validation...").PerformClick();
+            Check(automaticQueries == 1 && automaticDialogs == 2 &&
+                MonitorProfiles.Load(Path.Combine(automaticDirectory, "monitor-profiles.json"))["automatic-display"]
+                    .Inputs.Select(input => input.Value).SequenceEqual(["0x0005"]),
+                "Resume restores remaining journal candidates without querying again or reintroducing removed failures");
+            buttons.Single(button => button.Text == "Query and validate inputs...").PerformClick();
+            var active = (MonitorProfile)typeof(MainForm).GetField("activeProfile", flags)!.GetValue(automatic)!;
+            var staged = (DataGridView)typeof(MainForm).GetField("profileGrid", flags)!.GetValue(automatic)!;
+            var inquiry = (TextBox)typeof(MainForm).GetField("inquiryResult", flags)!.GetValue(automatic)!;
+            Check(automaticQueries == 2 && automaticDialogs == 3 && active.Configured &&
+                active.Inputs.Select(input => input.Value).SequenceEqual(["0x0005"]) &&
+                staged.Rows.Cast<DataGridViewRow>().Count(row => !row.IsNewRow) == 3 && inquiry.Visible,
+                "Canceling revalidation keeps confirmed switching available and retains staged candidates and query results");
+            settingsSelector.SelectedIndex = 0;
+            commitSelection.Invoke(settingsSelector, [EventArgs.Empty]);
+            Check(automaticQueries == 2 && automaticDialogs == 3 && selector.SelectedItem == otherDisplay,
+                "Selecting another new monitor in Settings doesn't initiate a query");
+            selector.SelectedIndex = 1;
+            commitSelection.Invoke(selector, [EventArgs.Empty]);
+            Check(automaticQueries == 2 && automaticDialogs == 3,
+                "Returning to a saved monitor through the dropdown does not repeat validation");
+            typeof(MainForm).GetField("profileStoreAvailable", flags)!.SetValue(automatic, false);
+            typeof(MainForm).GetField("startInTray", flags)!.SetValue(automatic, true);
+            buttons.Single(button => button.Text == "Query and validate inputs...").PerformClick();
+            Check(automaticQueries == 2 && automaticDialogs == 3,
+                "An unavailable profile store blocks validation before any test dialog or monitor calls");
+        }
+        int partialQueries = 0, partialDialogs = 0;
+        using (var partial = new MainForm(startInTray: true,
+            settingsDirectory: Path.Combine(placementDirectory, "partial-input-inquiry"),
+            queryInputs: (monitor, current, cancellation) =>
+            {
+                partialQueries++;
+                return Task.FromResult(partialQueries == 1
+                    ? new MonitorInputInquiry(null, null, ["Capabilities and current input unavailable"])
+                    : new MonitorInputInquiry(null, 5, ["Capabilities unavailable"]));
+            },
+            showInputTests: (dialog, owner) =>
+            {
+                partialDialogs++;
+                var list = dialog.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<ListBox>().Single();
+                Check(list.Items.Count == 1 && list.Items[0]!.ToString()!.Contains("0x0005"),
+                    "A readable current input remains testable when capabilities inquiry fails");
+                return DialogResult.Cancel;
+            }))
+        {
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            typeof(MainForm).GetField("initializationQueued", flags)!.SetValue(partial, true);
+            typeof(MainForm).GetField("stale", flags)!.SetValue(partial, false);
+            typeof(MainForm).GetField("busy", flags)!.SetValue(partial, true);
+            using var display = new NativeMonitor(0, "Partial display", "Partial display", "partial-display");
+            var selector = (ComboBox)typeof(MainForm).GetField("monitors", flags)!.GetValue(partial)!;
+            selector.Items.Add(display);
+            selector.SelectedIndex = 0;
+            typeof(MainForm).GetField("busy", flags)!.SetValue(partial, false);
+            partial.RenderMonitorProfile(new MonitorProfile(), "partial-display", display);
+            var window = (Form)typeof(MainForm).GetField("advanced", flags)!.GetValue(partial)!;
+            SelectManualInputs(window);
+            window.Show();
+            var run = typeof(MainForm).GetMethod("QueryAndValidateInputsAsync", flags)!;
+            ((Task)run.Invoke(partial, [false])!).GetAwaiter().GetResult();
+            var result = (TextBox)typeof(MainForm).GetField("inquiryResult", flags)!.GetValue(partial)!;
+            var error = (Label)typeof(MainForm).GetField("errorStatus", flags)!.GetValue(partial)!;
+            Check(partialQueries == 1 && partialDialogs == 0 && result.Visible &&
+                result.Text.Contains("No input values are available to test") &&
+                result.Text.Contains("DDC/CI") && !error.Text.Contains("couldn't apply"),
+                "A connected display with no readable inputs gets actionable guidance rather than a misleading settings error");
+            ((Task)run.Invoke(partial, [false])!).GetAwaiter().GetResult();
+            Check(partialQueries == 2 && partialDialogs == 1 &&
+                result.Text.Contains("Current input reported: 0x0005") &&
+                result.Text.Contains("not a list of all inputs"),
+                "Partial inquiry exposes its unverified current reading and opens validation without assuming other inputs");
+        }
+        string sequenceDirectory = Path.Combine(placementDirectory, "all-input-sequence");
+        string sequenceJournal = Path.Combine(sequenceDirectory, "tests.json");
+        string validatedPath = Path.Combine(sequenceDirectory, "validated.json");
+        var sequenceProfile = MonitorProfiles.FromCapabilities("(vcp(60(05 06 0F)))");
+        var sequence = InputTesting.Create("sequence-display", sequenceProfile, sequenceProfile.Inputs.Select(input => input.Id));
+        var sequenceMonitor = new ScriptedInputMonitor { CurrentValue = 17 };
+        List<MonitorProfile> savedConfigurations = [];
+        using (var sequenceDialog = new InputTestDialog(sequence, sequenceMonitor, () => true,
+            () => InputTesting.Save(sequenceJournal, sequence), profile =>
+            {
+                savedConfigurations.Add(InputTesting.Clone(profile));
+                File.WriteAllText(validatedPath, JsonSerializer.Serialize(profile));
+                sequenceMonitor.IgnoreWrite = savedConfigurations.Count == 1;
+            }, SystemFonts.MessageBoxFont!, null, delay: (_, _) => Task.CompletedTask))
+        {
+            void CompleteUiTask(Task task)
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (!task.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(1);
+                }
+                Check(task.IsCompleted, "Guided sequence completes its bounded fake monitor operation");
+                task.GetAwaiter().GetResult();
+            }
+            CompleteUiTask(sequenceDialog.SendAsync());
+            Check(sequenceMonitor.Writes == 0, "Automatic all-input testing sends nothing before recovery and Start approval");
+            sequenceDialog.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<CheckBox>().Single().Checked = true;
+            CompleteUiTask(sequenceDialog.SendAsync());
+            Check(sequenceMonitor.Writes == 1 && savedConfigurations.Count == 0,
+                "The sequence tests only the first input and waits for a physical answer before saving or advancing");
+            CompleteUiTask(sequenceDialog.ObserveAsync(true));
+            Check(sequenceMonitor.Writes == 2 && savedConfigurations.Count == 1 &&
+                savedConfigurations[0].Configured && savedConfigurations[0].Inputs.Count == 1 &&
+                savedConfigurations[0].Inputs[0].Name == "Input 1",
+                "Yes saves the confirmed input under its neutral name, then automatically tests the next candidate");
+            CompleteUiTask(sequenceDialog.ObserveAsync(false));
+            Check(sequenceMonitor.Writes == 3 && sequence.Candidates[1].Outcome == InputTestOutcome.ConfirmedNotWorking &&
+                savedConfigurations[1].Inputs.Count == 1 && savedConfigurations[1].Inputs.All(input => input.Value != "0x0006"),
+                "Confirmed no change removes the candidate from saved inputs and advances to the remaining input");
+            CompleteUiTask(sequenceDialog.SkipAsync());
+            var retained = InputTesting.Load(sequenceJournal, "sequence-display");
+            var persisted = JsonSerializer.Deserialize<MonitorProfile>(File.ReadAllText(validatedPath))!;
+            Check(sequenceMonitor.Writes == 3 && persisted.Inputs.Count == 1 &&
+                retained.Candidates.Count == 3 && retained.Candidates[2].Outcome == InputTestOutcome.Inconclusive,
+                "Uncertain candidates remain recoverable in the journal, never become active inputs, and are not automatically retried");
+            var previouslyReviewed = InputTesting.Clone(sequenceProfile);
+            previouslyReviewed.Source = InputConfigurationSource.UserConfigured;
+            Check(InputTesting.ValidatedConfiguration(sequence, previouslyReviewed).Inputs
+                .Select(input => input.Value).SequenceEqual(["0x0005", "0x000F"]),
+                "Revalidation removes confirmed failures but preserves previously reviewed inputs whose repeat remains uncertain");
         }
         string loggingUiDirectory = Path.Combine(placementDirectory, "logging-preferences");
         Directory.CreateDirectory(loggingUiDirectory);
@@ -1206,6 +1640,59 @@ var layoutThread = new Thread(() =>
             Check(genericButtons.Length == 0 && genericTray.Length == 0 && !review.Checked &&
                 explanation.Text.Contains("couldn't identify") && explanation.Text.Contains("advertised"),
                 "An unidentified display offers review guidance, never unverified main or tray switching actions");
+            var inputSummary = (TextBox)typeof(MainForm).GetField("inquiryResult", flags)!.GetValue(generic)!;
+            var cached = MonitorProfiles.FromCapabilities("(vcp(60(05 0F)))");
+            cached.Inputs[0].Name = "Input 0x0005";
+            cached.Inputs[1].Name = "My display";
+            generic.RenderMonitorProfile(cached, "generic-test", genericMonitor);
+            var cachedGrid = (DataGridView)typeof(MainForm).GetField("profileGrid", flags)!.GetValue(generic)!;
+            Check(Convert.ToString(cachedGrid.Rows[0].Cells[0].Value) == "Input 1" &&
+                Convert.ToString(cachedGrid.Rows[1].Cells[0].Value) == "My display" &&
+                cached.Inputs[0].Name == "Input 0x0005",
+                "Cached advertised hex labels become numbered names without overwriting custom names or saved data");
+            cached.Source = InputConfigurationSource.UserConfigured;
+            generic.RenderMonitorProfile(cached, "generic-test", genericMonitor);
+            Check(Convert.ToString(cachedGrid.Rows[0].Cells[0].Value) == "Input 0x0005",
+                "A reviewed user label is retained even when it resembles an old autogenerated label");
+            var initialProfile = MonitorProfiles.FromCapabilities("(vcp(60(0F 10 11 12)))");
+            var advertised = MonitorProfiles.FromCapabilities("(vcp(60(05 0F)))");
+            generic.RenderMonitorProfile(initialProfile, "generic-test", genericMonitor);
+            var inquiryWindow = (Form)typeof(MainForm).GetField("advanced", flags)!.GetValue(generic)!;
+            SelectManualInputs(inquiryWindow);
+            inquiryWindow.Show();
+            generic.ApplyInquiryResult(initialProfile, new MonitorInputInquiry(advertised, 15, []), genericMonitor);
+            Check(inputSummary.Text.Contains("Advertised inputs (unverified): 0x0005, 0x000F") &&
+                inputSummary.Text.Contains("Current input reported: 0x000F") &&
+                inputSummary.Visible && inputSummary.Height >= 60 && inputSummary.Width > 100 &&
+                !review.Checked && ((Button[])typeof(MainForm).GetField("switches", flags)!.GetValue(generic)!).Length == 0 &&
+                ((DataGridView)typeof(MainForm).GetField("profileGrid", flags)!.GetValue(generic)!).Rows
+                    .Cast<DataGridViewRow>().Any(row => Convert.ToString(row.Cells[1].Value) == "0x0005"),
+                "Inputs displays current reading separately and adds unverified candidates without enabling switching");
+            var inquiryGrid = (DataGridView)typeof(MainForm).GetField("profileGrid", flags)!.GetValue(generic)!;
+            inquiryGrid.Rows[0].Cells[0].Value = "Staged name";
+            generic.ApplyInquiryResult(initialProfile, new MonitorInputInquiry(null, null, []), genericMonitor);
+            Check(inputSummary.Text.Contains("Advertised inputs: unavailable") &&
+                inputSummary.Text.Contains("Current input: unavailable") &&
+                !inputSummary.Text.Contains("Advertised inputs (unverified)") &&
+                Convert.ToString(inquiryGrid.Rows[0].Cells[0].Value) == "Staged name",
+                "Failed inquiry replaces the prior result and leaves staged edits unchanged");
+            var reviewedProfile = InputTesting.Clone(initialProfile);
+            reviewedProfile.Source = InputConfigurationSource.UserConfigured;
+            generic.RenderMonitorProfile(reviewedProfile, "generic-test", genericMonitor);
+            generic.ApplyInquiryResult(reviewedProfile, new MonitorInputInquiry(null, 5, []), genericMonitor);
+            var activeAfterInquiry = (MonitorProfile)typeof(MainForm).GetField("activeProfile", flags)!.GetValue(generic)!;
+            Check(activeAfterInquiry.Configured && activeAfterInquiry.Inputs.Count == 4 &&
+                ((Button[])typeof(MainForm).GetField("switches", flags)!.GetValue(generic)!).Length == 4 &&
+                inquiryGrid.Rows.Cast<DataGridViewRow>().Any(row => Convert.ToString(row.Cells[1].Value) == "0x0005"),
+                "Partial inquiry stages the current input without disabling or modifying reviewed switching inputs");
+            generic.ApplyInquiryResult(reviewedProfile, new MonitorInputInquiry(advertised, 6, []), genericMonitor);
+            var inquiryValues = inquiryGrid.Rows.Cast<DataGridViewRow>().Where(row => !row.IsNewRow)
+                .Select(row => Convert.ToString(row.Cells[1].Value)).ToArray();
+            Check(inquiryValues.Count(value => value == "0x0005") == 1 &&
+                inquiryValues.Count(value => value == "0x0006") == 1 &&
+                inquiryValues.Count(value => value == "0x000F") == 1,
+                "A current input omitted by advertised capabilities is added once alongside distinct advertised values");
+            inquiryWindow.Hide();
             var configuredFour = MonitorProfiles.FromCapabilities("(vcp(60(0F 10 11 12)))");
             configuredFour.Source = InputConfigurationSource.UserConfigured;
             generic.RenderMonitorProfile(configuredFour, "generic-test", genericMonitor);
@@ -1271,7 +1758,7 @@ var layoutThread = new Thread(() =>
                 var uiSession = InputTesting.Create("generic-test", testProfileForUi,
                     [testProfileForUi.Inputs[0].Id]);
                 using (var testDialog = new InputTestDialog(uiSession, genericMonitor, () => false,
-                    () => { }, generic.Font, null))
+                    () => { }, _ => { }, generic.Font, null))
                 {
                     testDialog.Show();
                     testDialog.PerformLayout();
@@ -1279,8 +1766,8 @@ var layoutThread = new Thread(() =>
                         .Controls.OfType<FlowLayoutPanel>().SelectMany(panel => panel.Controls.OfType<Button>()).ToArray();
                     Check(testDialog.ClientSize.Width >= Math.Min(600 * testDialog.DeviceDpi / 96d,
                         Screen.FromControl(testDialog).WorkingArea.Width - 80) &&
-                        !testActions.Single(button => button.Text == "Test selected input").Enabled &&
-                        !testActions.Single(button => button.Text == "I saw this physical input").Enabled,
+                        !testActions.Single(button => button.Text == "Start testing all inputs").Enabled &&
+                        !testActions.Single(button => button.Text == "Yes, input changed - save").Enabled,
                         "Test UI uses normal dimensions and blocks disconnected or unapproved hardware commands and unearned success");
                     testDialog.Close();
                 }
@@ -1288,7 +1775,7 @@ var layoutThread = new Thread(() =>
                 {
                     using var testFont = new System.Drawing.Font(generic.Font.FontFamily, size);
                     using var connectedDialog = new InputTestDialog(uiSession, genericMonitor, () => true,
-                        () => { }, testFont, null);
+                        () => { }, _ => { }, testFont, null);
                     connectedDialog.Show();
                     var messageLoop = Stopwatch.StartNew();
                     while (messageLoop.ElapsedMilliseconds < 650)
@@ -1300,16 +1787,15 @@ var layoutThread = new Thread(() =>
                     var actions = connectedDialog.Controls.OfType<TableLayoutPanel>().Single()
                         .Controls.OfType<FlowLayoutPanel>().SelectMany(panel => panel.Controls.OfType<Button>()).ToArray();
                     Check(connectedDialog.Width <= dialogArea.Width && connectedDialog.Height <= dialogArea.Height &&
-                        !actions.Single(button => button.Text == "Test selected input").Enabled &&
+                        !actions.Single(button => button.Text == "Start testing all inputs").Enabled &&
                         actions.Single(button => button.Text == "Stop / close").Enabled,
                         "Connected test dialog remains responsive and screen-bounded through timer/layout cycles at " + size + "pt");
                     connectedDialog.Close();
                 }
-                var reviewTabs = reviewWindow.Controls.OfType<TabControl>().Single();
                 using (var reviewFont = new System.Drawing.Font(reviewWindow.Font.FontFamily, 18))
                 {
                     reviewWindow.Font = reviewFont;
-                    reviewTabs.SelectedIndex = 1;
+                    SelectManualInputs(reviewWindow);
                     reviewWindow.Show();
                     reviewWindow.PerformLayout();
                     var reviewBounds = reviewWindow.RectangleToClient(review.RectangleToScreen(review.ClientRectangle));
@@ -1432,7 +1918,7 @@ var layoutThread = new Thread(() =>
         using var main = new MainForm(windowPositionPath: placementPath);
         var menu = main.MainMenuStrip ?? throw new Exception("Standard menu bar is missing.");
         var settingsMenu = (ToolStripMenuItem)menu.Items[0];
-        string[] expectedMenu = ["&General...", "&Inputs...", "&Advanced...", "Check for updates...",
+        string[] expectedMenu = ["&General...", "&Advanced...", "Check for updates...",
             "About Connected Display Input Selector...", "E&xit"];
         Check(settingsMenu.Text == "&Settings" && settingsMenu.DropDownItems.OfType<ToolStripMenuItem>()
             .Select(item => item.Text).SequenceEqual(expectedMenu),
@@ -1464,18 +1950,20 @@ var layoutThread = new Thread(() =>
             "Advanced window cannot be manually resized or maximized");
         var settingsTabs = advanced.Controls.OfType<TabControl>().Single();
         Check(settingsTabs.TabPages.Cast<TabPage>().Select(tab => tab.Text)
-            .SequenceEqual(["General", "Inputs", "Advanced"]),
-            "Settings separates everyday preferences, input presentation, and technical settings");
+            .SequenceEqual(["General", "Advanced"]),
+            "Settings keeps manual input configuration out of everyday preferences");
         var generalPanel = settingsTabs.TabPages[0].Controls.OfType<TableLayoutPanel>().Single();
         Check(generalPanel.Controls.OfType<CheckBox>().Select(control => control.Text)
             .SequenceEqual(["Run at Windows startup", "Ask before switching inputs"]) &&
             generalPanel.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<Button>()
-                .Select(button => button.Text).SequenceEqual(["Save selected monitor as default", "Clear default monitor"]),
-            "General groups startup, confirmation, and both default-monitor actions");
-        var technicalTabs = settingsTabs.TabPages[2].Controls.OfType<TabControl>().Single();
+                .Select(button => button.Text).SequenceEqual(["Save selected monitor as default", "Clear default monitor", "Export settings backup..."]),
+            "General groups startup, confirmation, default-monitor actions, and settings backup");
+        var technicalTabs = settingsTabs.TabPages[1].Controls.OfType<TabControl>().Single();
         Check(technicalTabs.TabPages.Cast<TabPage>().Select(tab => tab.Text)
-            .SequenceEqual(["Diagnostics", "Development"]),
-            "Advanced keeps diagnostics and isolates the development-only preset without a redundant Input values page");
+            .SequenceEqual(["Model profiles", "Manual inputs", "Diagnostics", "Development"]),
+            "Advanced groups model profiles, manual inputs, diagnostics and the development-only preset");
+        var namesPage = technicalTabs.TabPages[1];
+        var diagnosticsPage = technicalTabs.TabPages[2];
         IEnumerable<Control> Descendants(Control parent) =>
             parent.Controls.Cast<Control>().SelectMany(child => new[] { child }.Concat(Descendants(child)));
         var help = (ToolTip)typeof(MainForm).GetField("buttonHelp",
@@ -1511,10 +1999,11 @@ var layoutThread = new Thread(() =>
         var inputValues = (TextBox[])typeof(MainForm).GetField("values",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(main)!;
         string[] valuesBeforeNavigation = inputValues.Select(field => field.Text).ToArray();
-        for (int index = 0; index < 3; index++)
+        for (int index = 0; index < 2; index++)
         {
             settingsMenu.DropDownItems[index].PerformClick();
-            Check(advanced.Visible && settingsTabs.SelectedIndex == index,
+            Check(advanced.Visible && settingsTabs.SelectedIndex == index &&
+                (index != 1 || technicalTabs.SelectedTab?.Text == "Model profiles"),
                 $"{settingsMenu.Text} shortcut opens the matching settings section {index}");
             advanced.Hide();
             main.Hide();
@@ -1560,8 +2049,7 @@ var layoutThread = new Thread(() =>
                 Check(restoredButtons.Select(button => button.Text).SequenceEqual(labels),
                     "Restart restores custom names from disk");
             }
-            var tabs = advanced.Controls.OfType<TabControl>().Single();
-            var namesLayout = (TableLayoutPanel)tabs.TabPages[1].Controls[0];
+            var namesLayout = (TableLayoutPanel)namesPage.Controls[0];
             var actions = (TableLayoutPanel)namesLayout.GetControlFromPosition(0, 4)!;
             var restoreNames = actions.Controls.OfType<Button>().Single(button => button.Text == "Restore default names");
             typeof(Button).GetMethod("OnClick",
@@ -1619,8 +2107,8 @@ var layoutThread = new Thread(() =>
                         $"Visible cards reflow in two columns with an optional full-width final card for mask {mask} at {size}pt");
                     Check(hiddenMessage.Visible == (count == 0) &&
                         trayMenu.Items.OfType<ToolStripMenuItem>().Single(item =>
-                            item.Text == "All inputs hidden - Settings > Inputs...").Available == (count == 0) &&
-                        (count != 0 || (hiddenMessage.Text.Contains("Settings > Inputs") &&
+                            item.Text == "All inputs hidden - Advanced > Manual inputs").Available == (count == 0) &&
+                        (count != 0 || (hiddenMessage.Text.Contains("Advanced > Manual inputs") &&
                         hiddenMessage.Height >= hiddenMessage.GetPreferredSize(new System.Drawing.Size(hiddenMessage.Width, 0)).Height &&
                         hiddenMessage.Right <= inputPanel.ClientSize.Width)),
                         $"All-hidden state directs users to Settings without clipping at {size}pt");
@@ -1687,14 +2175,15 @@ var layoutThread = new Thread(() =>
                 advanced.Font = font;
                 var namesTabs = advanced.Controls.OfType<TabControl>().Single();
                 namesTabs.SelectedIndex = 1;
+                technicalTabs.SelectedTab = namesPage;
                 _ = advanced.Handle;
                 _ = namesTabs.Handle;
-                _ = namesTabs.TabPages[1].Handle;
+                _ = namesPage.Handle;
                 advanced.PerformAutoScale();
                 advanced.PerformLayout();
                 namesTabs.PerformLayout();
-                namesTabs.TabPages[1].PerformLayout();
-                var namesPanel = (TableLayoutPanel)namesTabs.TabPages[1].Controls[0];
+                namesPage.PerformLayout();
+                var namesPanel = (TableLayoutPanel)namesPage.Controls[0];
                 namesPanel.PerformLayout();
                 typeof(MainForm).GetMethod("SizeSettingsWindow",
                     System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(main, null);
@@ -1704,11 +2193,10 @@ var layoutThread = new Thread(() =>
                     namesPanel.Controls.OfType<Label>().All(label => label.Right <= namesPanel.ClientSize.Width),
                     $"Custom-name settings fit without clipping at {size}pt " +
                     $"(panel={namesPanel.ClientSize}, labels={string.Join("; ", namesPanel.Controls.OfType<Label>().Select(label => label.Bounds))})");
-                foreach (var page in new[] { settingsTabs.TabPages[0], settingsTabs.TabPages[1],
-                technicalTabs.TabPages[0] })
+                foreach (var page in new[] { settingsTabs.TabPages[0], namesPage, technicalTabs.TabPages[0], diagnosticsPage })
                 {
                     settingsTabs.SelectedIndex = settingsTabs.TabPages.Contains(page)
-                        ? settingsTabs.TabPages.IndexOf(page) : 2;
+                        ? settingsTabs.TabPages.IndexOf(page) : 1;
                     technicalTabs.SelectedIndex = technicalTabs.TabPages.Contains(page)
                         ? technicalTabs.TabPages.IndexOf(page) : 0;
                     _ = page.Handle;
@@ -1744,7 +2232,7 @@ var layoutThread = new Thread(() =>
                         $"controls={string.Join("; ", panel.Controls.Cast<Control>().Select(control => $"{control.Text}: {control.Bounds}, preferred={control.GetPreferredSize(new System.Drawing.Size(control.Width, 0))}"))}, " +
                         $"buttons={string.Join("; ", panel.Controls.OfType<TableLayoutPanel>().SelectMany(actions => actions.Controls.Cast<Control>()).Select(control => $"{control.Text}: {control.Bounds}, parent={control.Parent!.ClientSize}"))})");
                 }
-                technicalTabs.SelectedIndex = 0;
+                technicalTabs.SelectedTab = diagnosticsPage;
                 var diagnosticPage = technicalTabs.SelectedTab!;
                 diagnosticPage.PerformLayout();
                 var diagnosticPanel = diagnosticPage.Controls.OfType<TableLayoutPanel>().Single();
