@@ -7,6 +7,9 @@ internal sealed class WebInputTestController : IDisposable
     private readonly Action persist;
     private readonly Action changed;
     private readonly MonitorProfile baseline;
+    private readonly Action<MonitorProfile>? saveValidated;
+    private readonly HashSet<int> skipped = [];
+    private bool recoveryConfirmed;
     private readonly Func<TimeSpan, CancellationToken, Task> delay;
     private readonly CancellationTokenSource cancellation = new();
 
@@ -15,10 +18,13 @@ internal sealed class WebInputTestController : IDisposable
     internal bool JournalAvailable { get; private set; } = true;
     internal bool Connected => current();
     internal string Status { get; private set; } = "";
+    internal bool Sequential => saveValidated is not null;
+    internal int ActiveIndex { get; private set; } = -1;
+    internal bool Completed { get; private set; }
 
     internal WebInputTestController(InputTestSession session, IMonitorConnection monitor, Func<bool> current,
         Action persist, MonitorProfile baseline, Action changed,
-        Func<TimeSpan, CancellationToken, Task>? delay = null)
+        Func<TimeSpan, CancellationToken, Task>? delay = null, Action<MonitorProfile>? saveValidated = null)
     {
         Session = session;
         this.monitor = monitor;
@@ -27,6 +33,7 @@ internal sealed class WebInputTestController : IDisposable
         this.baseline = InputTesting.Clone(baseline);
         this.changed = changed;
         this.delay = delay ?? Task.Delay;
+        this.saveValidated = saveValidated;
     }
 
     internal async Task RunAsync(int index, bool recoveryConfirmed)
@@ -69,10 +76,15 @@ internal sealed class WebInputTestController : IDisposable
 
     internal void Observe(int index, bool worked, string observation)
     {
-        if (Running || !JournalAvailable || (uint)index >= Session.Candidates.Count || (!worked && !Connected))
+        if (Running || !JournalAvailable || (uint)index >= Session.Candidates.Count || (!worked && !Connected) ||
+            (Sequential && (Completed || index != ActiveIndex)))
             throw new InvalidOperationException("The test result cannot be recorded in the current state.");
         InputTesting.Confirm(Session.Candidates[index], worked, observation);
-        try { persist(); }
+        try
+        {
+            persist();
+            saveValidated?.Invoke(InputTesting.ValidatedConfiguration(Session, baseline));
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             JournalAvailable = false;
@@ -80,6 +92,32 @@ internal sealed class WebInputTestController : IDisposable
             throw;
         }
         changed();
+    }
+
+    internal async Task RunSequenceAsync(bool confirmed)
+    {
+        if (!Sequential || Running || !confirmed || !JournalAvailable || !Connected || Completed)
+            throw new InvalidOperationException("Confirm that you can return using the monitor's physical Source control.");
+        recoveryConfirmed = true;
+        ActiveIndex = Session.Candidates.FindIndex(candidate =>
+            candidate.Outcome is not (InputTestOutcome.ConfirmedWorking or InputTestOutcome.ConfirmedNotWorking) &&
+            !skipped.Contains(Session.Candidates.IndexOf(candidate)));
+        if (ActiveIndex < 0)
+        {
+            Completed = true;
+            Status = "Validation finished. Confirmed results are saved; skipped inputs remain in the journal.";
+            changed();
+            return;
+        }
+        await RunAsync(ActiveIndex, recoveryConfirmed);
+    }
+
+    internal async Task SkipAsync(int index)
+    {
+        if (!Sequential || Running || !JournalAvailable || !Connected || index != ActiveIndex || index < 0)
+            throw new InvalidOperationException("There is no active input to skip.");
+        skipped.Add(index);
+        await RunSequenceAsync(recoveryConfirmed);
     }
 
     internal MonitorProfile Propose(bool hideFailures)

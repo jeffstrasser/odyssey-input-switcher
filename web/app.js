@@ -14,25 +14,34 @@ let submittedDraft = null;
 let profileMonitorRevision = -1;
 let inputTestId = null;
 let inputTestState = null;
+let modelDialogState = null;
 const send = message => window.chrome.webview.postMessage(message);
 const monitors = document.getElementById("monitors");
 const inputs = document.getElementById("inputs");
 const byId = id => document.getElementById(id);
 function showTab(tab) {
-  for (const name of ["general", "inputs", "advanced"]) {
-    byId(name === "inputs" ? "input-settings" : name).hidden = name !== tab;
-    document.querySelector(`[data-tab="${name}"]`).setAttribute("aria-pressed", String(name === tab));
+  for (const [name, id] of [["general", "general"], ["inputs", "input-settings"],
+    ["advanced", "model-settings"], ["diagnostics", "advanced"], ["development", "development"]]) {
+    byId(id).hidden = name !== tab;
   }
+  byId("advanced-nav").hidden = tab === "general";
+  for (const button of document.querySelectorAll("[data-tab]"))
+    button.setAttribute("aria-pressed", String(button.dataset.tab === (tab === "general" ? "general" : "advanced")));
+  for (const button of document.querySelectorAll("[data-advanced-tab]"))
+    button.setAttribute("aria-pressed", String(button.dataset.advancedTab === tab));
 }
 byId("settings").addEventListener("click", () => { byId("home").hidden = true; byId("settings-view").hidden = false; showTab("general"); });
 byId("back").addEventListener("click", () => { byId("settings-view").hidden = true; byId("home").hidden = false; });
 document.querySelectorAll("[data-tab]").forEach(button => button.addEventListener("click", () => showTab(button.dataset.tab)));
+document.querySelectorAll("[data-advanced-tab]").forEach(button => button.addEventListener("click", () => showTab(button.dataset.advancedTab)));
+byId("manual-inputs").addEventListener("click", () => showTab("inputs"));
 for (const [id, command] of [["startup", "setStartup"], ["confirmation", "setConfirmation"], ["logging", "setLogging"]]) {
   byId(id).addEventListener("change", event => send({ command, checked: event.target.checked, generation }));
 }
 for (const [id, command] of [["save-default", "saveDefault"], ["clear-default", "clearDefault"],
   ["read-diagnostics", "readDiagnostics"], ["updates", "checkUpdates"], ["open-log", "openLogFolder"],
-  ["quit", "exit"], ["dismiss-error", "dismissError"]]) {
+  ["quit", "exit"], ["dismiss-error", "dismissError"], ["export-settings", "exportSettings"],
+  ["browse-models", "browseModels"], ["retry-database", "retryModelDatabase"]]) {
   byId(id).addEventListener("click", () => send({ command, generation }));
 }
 function addInputRow(input) {
@@ -61,13 +70,6 @@ function addInputRow(input) {
   check.addEventListener("change", markEdited);
   visible.append(check, " Show this input");
   row.append(visible);
-  const test = document.createElement("label");
-  const testCheck = document.createElement("input");
-  testCheck.type = "checkbox";
-  testCheck.dataset.field = "test";
-  testCheck.disabled = !profileEditable;
-  test.append(testCheck, " Select for guided testing");
-  row.append(test);
   const evidence = document.createElement("p");
   evidence.textContent = input.evidence || "Not tested";
   row.append(evidence);
@@ -107,8 +109,11 @@ function sendInputDraft(command) {
 }
 byId("save-inputs").addEventListener("click", () => sendInputDraft("saveInputs"));
 byId("query-inputs").addEventListener("click", () => sendInputDraft("queryInputs"));
-byId("start-tests").addEventListener("click", () => sendInputDraft("startInputTests"));
 byId("resume-tests").addEventListener("click", () => sendInputDraft("resumeInputTests"));
+byId("save-custom-model").addEventListener("click", () => sendInputDraft("saveCustomModel"));
+byId("apply-model").addEventListener("click", () => send({
+  command: "applyModelProfile", generation, index: byId("model-profiles").selectedIndex
+}));
 for (const [id, command] of [["restore-inputs", "restoreInputs"],
   ["import-inputs", "importPreviousInputs"], ["import-preset", "importPresetInputs"]]) {
   byId(id).addEventListener("click", () => {
@@ -145,18 +150,27 @@ byId("confirm-update").addEventListener("click", () => respondToUpdate(true));
 byId("update-dialog").addEventListener("cancel", event => { event.preventDefault(); respondToUpdate(false); });
 function updateTestControls() {
   if (!inputTestState) return;
-  const index = byId("test-candidate").selectedIndex;
+  const index = inputTestState.sequential && inputTestState.activeIndex >= 0
+    ? inputTestState.activeIndex : byId("test-candidate").selectedIndex;
   const candidate = inputTestState.candidates[index];
   const busy = inputTestState.running || inputTestState.stopping;
   const available = !busy && inputTestState.journalAvailable;
   const named = Boolean(byId("test-observation").value.trim());
-  byId("test-candidate").disabled = busy;
+  byId("test-candidate").disabled = busy || inputTestState.sequential;
   byId("test-recovery").disabled = busy;
   byId("test-observation").disabled = busy;
-  byId("test-send").disabled = !available || !inputTestState.connected || !candidate || !byId("test-recovery").checked;
-  byId("test-worked").disabled = !available || !candidate?.canConfirmWorked || !named;
-  byId("test-failed").disabled = !available || !candidate?.canConfirmFailed || !named;
+  byId("test-send").disabled = !available || inputTestState.completed || !inputTestState.connected || !candidate || !byId("test-recovery").checked;
+  byId("test-worked").disabled = !available || inputTestState.completed || !candidate?.canConfirmWorked || !named;
+  byId("test-failed").disabled = !available || inputTestState.completed || !candidate?.canConfirmFailed || !named;
   byId("test-apply").disabled = !available || !inputTestState.connected || !inputTestState.canApply;
+  byId("test-apply").hidden = Boolean(inputTestState.sequential);
+  byId("test-hide-failures").parentElement.hidden = Boolean(inputTestState.sequential);
+  byId("test-skip").hidden = !inputTestState.sequential;
+  byId("test-skip").disabled = !available || inputTestState.activeIndex < 0;
+  byId("test-send").textContent = inputTestState.sequential
+    ? inputTestState.completed ? "Validation finished" : inputTestState.activeIndex < 0 ? "Start testing all inputs" : "Retry this input" : "Test selected input";
+  byId("test-worked").textContent = inputTestState.sequential ? "Yes, input changed - save" : "I saw this physical input";
+  byId("test-failed").textContent = inputTestState.sequential ? "No change - remove" : "Confirmed no change";
   byId("test-stop").disabled = inputTestState.stopping;
   byId("test-status").textContent = [inputTestState.connected ? "" : "Connection changed. Testing is paused; stop and resume after reconnecting.",
     inputTestState.journalAvailable ? "" : "The test journal could not be saved. Testing is paused.",
@@ -168,6 +182,8 @@ for (const id of ["test-candidate", "test-recovery", "test-observation"]) {
 }
 byId("test-send").addEventListener("click", () => send({ command: "sendInputTest", requestId: inputTestId,
   index: byId("test-candidate").selectedIndex, checked: byId("test-recovery").checked, generation }));
+byId("test-skip").addEventListener("click", () => send({ command: "skipInputTest", requestId: inputTestId,
+  index: byId("test-candidate").selectedIndex }));
 for (const [id, accepted] of [["test-worked", true], ["test-failed", false]]) {
   byId(id).addEventListener("click", () => send({ command: "observeInputTest", requestId: inputTestId,
     index: byId("test-candidate").selectedIndex, accepted, observation: byId("test-observation").value }));
@@ -179,6 +195,36 @@ byId("test-apply").addEventListener("click", () => {
 function stopTests() { if (inputTestId !== null) send({ command: "stopInputTests", requestId: inputTestId }); }
 byId("test-stop").addEventListener("click", stopTests);
 byId("test-dialog").addEventListener("cancel", event => { event.preventDefault(); stopTests(); });
+function updateModelForm() {
+  if (!modelDialogState) return;
+  byId("confirm-model").disabled = modelDialogState.naming
+    ? !byId("manufacturer-name").value.trim() || !byId("model-name").value.trim()
+    : byId("library-model-choice").selectedIndex < 0;
+}
+byId("manufacturer-choice").addEventListener("change", () => {
+  byId("library-model-choice").replaceChildren();
+  for (const entry of modelDialogState?.options || [])
+    if (entry.manufacturer === byId("manufacturer-choice").value)
+      byId("library-model-choice").add(new Option(entry.model, String(entry.index)));
+  byId("library-model-choice").selectedIndex = -1;
+  updateModelForm();
+});
+byId("library-model-choice").addEventListener("change", updateModelForm);
+byId("manufacturer-name").addEventListener("input", updateModelForm);
+byId("model-name").addEventListener("input", updateModelForm);
+function cancelModel() {
+  if (modelDialogState) send({ command: "cancelModelDialog", requestId: modelDialogState.id });
+}
+byId("cancel-model").addEventListener("click", cancelModel);
+byId("model-dialog").addEventListener("cancel", event => { event.preventDefault(); cancelModel(); });
+byId("confirm-model").addEventListener("click", () => {
+  if (!modelDialogState) return;
+  byId("model-error").textContent = "";
+  send(modelDialogState.naming
+    ? { command: "nameLibraryModel", requestId: modelDialogState.id,
+      manufacturer: byId("manufacturer-name").value, model: byId("model-name").value }
+    : { command: "chooseLibraryModel", requestId: modelDialogState.id, index: Number(byId("library-model-choice").value) });
+});
 document.getElementById("refresh").addEventListener("click", () => send({ command: "refresh" }));
 monitors.addEventListener("change", () => send({ command: "selectMonitor", index: Number(monitors.value), generation }));
 window.chrome.webview.addEventListener("message", event => {
@@ -187,7 +233,33 @@ window.chrome.webview.addEventListener("message", event => {
     submittedDraft = null;
     document.getElementById("error").textContent = state.error;
     byId("error-panel").hidden = !state.error;
+    if (modelDialogState) byId("model-error").textContent = state.error || "";
     return;
+  }
+  if (state.modelDialog) {
+    if (modelDialogState?.id !== state.modelDialog.id) {
+      modelDialogState = state.modelDialog;
+      byId("model-title").textContent = modelDialogState.naming ? "Save custom monitor model" : "Choose monitor model";
+      byId("model-description").textContent = modelDialogState.naming
+        ? "Save a reusable local mapping. A custom model with the same manufacturer and name will be replaced."
+        : "Choose the exact model from its documentation. Using this mapping replaces your saved inputs for the selected display, with a recovery backup. No input command is sent.";
+      byId("confirm-model").textContent = modelDialogState.naming ? "Save custom model" : "Use mapping";
+      byId("model-naming").hidden = !modelDialogState.naming;
+      byId("model-browser").hidden = modelDialogState.naming;
+      byId("manufacturer-name").value = byId("model-name").value = "";
+      byId("manufacturer-choice").replaceChildren();
+      for (const name of new Set(modelDialogState.options.map(entry => entry.manufacturer)))
+        byId("manufacturer-choice").add(new Option(name, name));
+      byId("manufacturer-choice").selectedIndex = -1;
+      byId("library-model-choice").replaceChildren();
+      byId("model-error").textContent = "";
+      updateModelForm();
+      byId("model-dialog").showModal();
+      byId("cancel-model").focus();
+    }
+  } else {
+    modelDialogState = null;
+    if (byId("model-dialog").open) byId("model-dialog").close();
   }
   generation = state.generation;
   if (state.navigationRevision && state.navigationRevision !== navigationRevision) {
@@ -225,9 +297,17 @@ window.chrome.webview.addEventListener("message", event => {
     byId(id).disabled = !enabled;
   }
   for (const [id, enabled] of [["save-default", state.canSaveDefault], ["clear-default", state.canClearDefault],
-    ["read-diagnostics", state.canReadDiagnostics], ["updates", state.canCheckUpdates], ["open-log", state.canOpenLogFolder]]) {
+    ["read-diagnostics", state.canReadDiagnostics], ["updates", state.canCheckUpdates], ["open-log", state.canOpenLogFolder],
+    ["export-settings", state.canExportSettings], ["browse-models", state.canBrowseModels],
+    ["retry-database", state.canRetryModelDatabase], ["manual-inputs", state.canEditInputs]]) {
     byId(id).disabled = !enabled;
   }
+  byId("model-profile-status").textContent = state.modelProfileStatus || "";
+  byId("inquiry-result").textContent = state.inquiryResult || "";
+  byId("model-profiles").replaceChildren();
+  (state.modelProfiles || []).forEach((name, index) => byId("model-profiles").add(new Option(name, String(index))));
+  byId("model-profiles").selectedIndex = state.selectedModelProfile;
+  byId("model-profiles").disabled = byId("apply-model").disabled = !state.canChooseModel;
   for (const [id, value] of [["monitor-details", state.monitorDetails], ["diagnostic-summary", state.diagnosticSummary],
     ["diagnostic-log", state.diagnosticLog], ["logging-status", state.loggingStatus]]) byId(id).textContent = value || "";
   byId("version").textContent = state.version
@@ -265,7 +345,7 @@ window.chrome.webview.addEventListener("message", event => {
   byId("profile-explanation").textContent = state.profileExplanation || "";
   byId("add-input").disabled = byId("review-inputs").disabled = byId("save-inputs").disabled = !profileEditable;
   byId("query-inputs").disabled = byId("import-preset").disabled = !profileEditable;
-  byId("start-tests").disabled = byId("resume-tests").disabled = !profileEditable;
+  byId("save-custom-model").disabled = byId("resume-tests").disabled = !profileEditable;
   byId("restore-inputs").disabled = !state.canRestoreInputs;
   byId("import-inputs").disabled = !state.canImportPreviousInputs;
   if (state.profileRevision !== profileRevision) {
@@ -290,7 +370,8 @@ window.chrome.webview.addEventListener("message", event => {
     inputTestId = state.inputTests.id;
     inputTestState = state.inputTests;
     const select = byId("test-candidate");
-    const selected = newSession ? 0 : Math.max(select.selectedIndex, 0);
+    const selected = inputTestState.sequential && inputTestState.activeIndex >= 0
+      ? inputTestState.activeIndex : newSession ? 0 : Math.max(select.selectedIndex, 0);
     select.replaceChildren();
     inputTestState.candidates.forEach((candidate, index) => select.add(new Option(
       `${candidate.name} / ${candidate.value}: ${candidate.outcome} (${candidate.attempts} attempts)`, String(index))));

@@ -8,14 +8,16 @@ internal enum WebUiCommandKind
     SetStartup, SetConfirmation, SetLogging, SaveDefault, ClearDefault,
     ReadDiagnostics, CheckUpdates, OpenLogFolder, Exit, DismissError, SaveInputs, ConfirmInput,
     QueryInputs, RestoreInputs, ImportPreviousInputs, ImportPresetInputs, ConfirmUpdate,
-    StartInputTests, ResumeInputTests, SendInputTest, ObserveInputTest, ApplyInputTests, StopInputTests
+    StartInputTests, ResumeInputTests, SendInputTest, ObserveInputTest, ApplyInputTests, StopInputTests,
+    ExportSettings, BrowseModels, ApplyModelProfile, RetryModelDatabase, SaveCustomModel, SkipInputTest,
+    ChooseLibraryModel, NameLibraryModel, CancelModelDialog
 }
 
 internal sealed record WebInputEdit(string Id, string Name, string Value, bool Visible, bool Test = false);
 
 internal sealed record WebUiCommand(WebUiCommandKind Kind, int? Index = null, int? Generation = null,
     bool? Checked = null, IReadOnlyList<WebInputEdit>? Inputs = null, int? RequestId = null, bool? Accepted = null,
-    string? Observation = null);
+    string? Observation = null, string? Manufacturer = null, string? Model = null);
 
 internal static class WebUiBridge
 {
@@ -68,12 +70,42 @@ internal static class WebUiBridge
                 "observeInputTest" => WebUiCommandKind.ObserveInputTest,
                 "applyInputTests" => WebUiCommandKind.ApplyInputTests,
                 "stopInputTests" => WebUiCommandKind.StopInputTests,
+                "exportSettings" => WebUiCommandKind.ExportSettings,
+                "browseModels" => WebUiCommandKind.BrowseModels,
+                "applyModelProfile" => WebUiCommandKind.ApplyModelProfile,
+                "retryModelDatabase" => WebUiCommandKind.RetryModelDatabase,
+                "saveCustomModel" => WebUiCommandKind.SaveCustomModel,
+                "skipInputTest" => WebUiCommandKind.SkipInputTest,
+                "chooseLibraryModel" => WebUiCommandKind.ChooseLibraryModel,
+                "nameLibraryModel" => WebUiCommandKind.NameLibraryModel,
+                "cancelModelDialog" => WebUiCommandKind.CancelModelDialog,
                 _ => throw new InvalidOperationException("The request command is not supported.")
             };
-            if (command is WebUiCommandKind.SendInputTest or WebUiCommandKind.ObserveInputTest or
-                WebUiCommandKind.ApplyInputTests or WebUiCommandKind.StopInputTests)
+            if (command is WebUiCommandKind.ChooseLibraryModel or WebUiCommandKind.NameLibraryModel or WebUiCommandKind.CancelModelDialog)
             {
-                bool indexedTest = command is WebUiCommandKind.SendInputTest or WebUiCommandKind.ObserveInputTest;
+                int expectedFields = command == WebUiCommandKind.NameLibraryModel ? 4
+                    : command == WebUiCommandKind.ChooseLibraryModel ? 3 : 2;
+                if (properties.Count != expectedFields || !properties.TryGetValue("requestId", out var request) ||
+                    request.ValueKind != JsonValueKind.Number || !request.TryGetInt32(out int requestId) || requestId <= 0)
+                    throw new InvalidOperationException("The model dialog request is invalid.");
+                if (command == WebUiCommandKind.ChooseLibraryModel)
+                {
+                    if (!properties.TryGetValue("index", out var choice) || choice.ValueKind != JsonValueKind.Number ||
+                        !choice.TryGetInt32(out int index) || index < 0)
+                        throw new InvalidOperationException("The model choice is invalid.");
+                    return new(command, Index: index, RequestId: requestId);
+                }
+                if (command == WebUiCommandKind.CancelModelDialog)
+                    return new(command, RequestId: requestId);
+                if (!properties.TryGetValue("manufacturer", out var manufacturer) || manufacturer.ValueKind != JsonValueKind.String ||
+                    !properties.TryGetValue("model", out var model) || model.ValueKind != JsonValueKind.String)
+                    throw new InvalidOperationException("Enter a manufacturer and model name.");
+                return new(command, RequestId: requestId, Manufacturer: manufacturer.GetString()?.Trim(), Model: model.GetString()?.Trim());
+            }
+            if (command is WebUiCommandKind.SendInputTest or WebUiCommandKind.ObserveInputTest or
+                WebUiCommandKind.ApplyInputTests or WebUiCommandKind.StopInputTests or WebUiCommandKind.SkipInputTest)
+            {
+                bool indexedTest = command is WebUiCommandKind.SendInputTest or WebUiCommandKind.ObserveInputTest or WebUiCommandKind.SkipInputTest;
                 bool checkedTest = command is WebUiCommandKind.SendInputTest or WebUiCommandKind.ApplyInputTests;
                 bool observedTest = command == WebUiCommandKind.ObserveInputTest;
                 bool needsGeneration = command == WebUiCommandKind.SendInputTest;
@@ -122,10 +154,10 @@ internal static class WebUiBridge
                 return new(command, Index: testIndex, Generation: testGeneration, Checked: testChecked, RequestId: requestValue,
                     Accepted: testAccepted, Observation: observation);
             }
-            bool indexed = command is WebUiCommandKind.SelectMonitor or WebUiCommandKind.SwitchInput;
+            bool indexed = command is WebUiCommandKind.SelectMonitor or WebUiCommandKind.SwitchInput or WebUiCommandKind.ApplyModelProfile;
             bool toggled = command is WebUiCommandKind.SetStartup or WebUiCommandKind.SetConfirmation or WebUiCommandKind.SetLogging;
             bool editsInputs = command is WebUiCommandKind.SaveInputs or WebUiCommandKind.QueryInputs or
-                WebUiCommandKind.StartInputTests or WebUiCommandKind.ResumeInputTests;
+                WebUiCommandKind.StartInputTests or WebUiCommandKind.ResumeInputTests or WebUiCommandKind.SaveCustomModel;
             bool confirmsInput = command == WebUiCommandKind.ConfirmInput;
             bool confirmsUpdate = command == WebUiCommandKind.ConfirmUpdate;
             bool requiresGeneration = command is not (WebUiCommandKind.Ready or WebUiCommandKind.Refresh or

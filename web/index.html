@@ -28,8 +28,13 @@
       <div class="settings-heading"><h1>Settings</h1><button id="back">Back to display</button></div>
       <nav aria-label="Settings sections">
         <button data-tab="general" aria-pressed="true">General</button>
-        <button data-tab="inputs" aria-pressed="false">Inputs</button>
         <button data-tab="advanced" aria-pressed="false">Advanced</button>
+      </nav>
+      <nav id="advanced-nav" aria-label="Advanced sections" hidden>
+        <button data-advanced-tab="advanced" aria-pressed="true">Model profiles</button>
+        <button data-advanced-tab="inputs" aria-pressed="false">Manual inputs</button>
+        <button data-advanced-tab="diagnostics" aria-pressed="false">Diagnostics</button>
+        <button data-advanced-tab="development" aria-pressed="false">Development</button>
       </nav>
       <section id="general" class="settings-panel">
         <h2>General</h2>
@@ -38,23 +43,43 @@
         <h3>Default display</h3>
         <p id="monitor-details"></p>
         <div class="actions"><button id="save-default">Save selected as default</button><button id="clear-default">Clear default</button></div>
+        <button id="export-settings">Export settings backup...</button>
+        <p>Save your monitor mappings, custom models, and preferences to a ZIP in Documents.</p>
+      </section>
+      <section id="model-settings" class="settings-panel" hidden>
+        <h2>Model profiles</h2>
+        <p id="model-profile-status"></p>
+        <label for="model-profiles">Monitor model profile</label>
+        <select id="model-profiles"></select>
+        <div class="actions">
+          <button id="apply-model">Use selected profile</button>
+          <button id="manual-inputs">Set up inputs manually...</button>
+          <button id="browse-models">Browse by manufacturer and model...</button>
+          <button id="retry-database">Retry database download</button>
+        </div>
+        <p>Choosing a model mapping does not query or switch monitor inputs. Custom models appear first in the browser.</p>
       </section>
       <section id="input-settings" class="settings-panel" hidden>
-        <h2>Inputs</h2>
+        <h2>Manual inputs</h2>
         <p id="profile-explanation"></p>
+        <p id="inquiry-result"></p>
         <div id="input-editor"></div>
         <div class="actions"><button id="add-input">Add input</button><button id="discard-inputs">Discard edits</button></div>
         <div class="actions input-actions">
-          <button id="query-inputs">Query monitor</button>
-          <button id="start-tests">Test selected inputs</button>
-          <button id="resume-tests">Resume saved tests</button>
+          <button id="query-inputs">Query and validate inputs...</button>
+          <button id="resume-tests">Resume input validation...</button>
           <button id="restore-inputs">Restore previous inputs</button>
           <button id="import-inputs">Use previous settings</button>
-          <button id="import-preset">Use Odyssey preset</button>
         </div>
-        <p>Query reads candidates without switching. The Odyssey preset is for development and may not apply to this display; review it before saving.</p>
+        <p>Query reads candidates, then opens guided validation. No test command is sent without your recovery acknowledgement and explicit approval.</p>
         <label class="setting-row"><span><strong>I reviewed these input names and values</strong><small>Saving does not switch inputs.</small></span><input id="review-inputs" type="checkbox"></label>
         <button id="save-inputs">Save monitor inputs</button>
+        <button id="save-custom-model">Save as custom model...</button>
+      </section>
+      <section id="development" class="settings-panel" hidden>
+        <h2>For development purposes only</h2>
+        <button id="import-preset">Use Odyssey preset</button>
+        <p>Owner-tested Odyssey values only. Review and save in Manual inputs before use on another display.</p>
       </section>
       <section id="advanced" class="settings-panel" hidden>
         <h2>Diagnostics</h2>
@@ -87,6 +112,24 @@
     <p>The current input edits will be discarded. The replacement still needs review before saving.</p>
     <div class="actions"><button id="cancel-replace" autofocus>Cancel</button><button id="confirm-replace">Replace edits</button></div>
   </dialog>
+  <dialog id="model-dialog" aria-labelledby="model-title">
+    <h2 id="model-title"></h2>
+    <p id="model-description"></p>
+    <div id="model-browser">
+      <label for="manufacturer-choice">Manufacturer</label>
+      <select id="manufacturer-choice"></select>
+      <label for="library-model-choice">Model</label>
+      <select id="library-model-choice"></select>
+    </div>
+    <div id="model-naming" hidden>
+      <label for="manufacturer-name">Manufacturer</label>
+      <input id="manufacturer-name" maxlength="96">
+      <label for="model-name">Model</label>
+      <input id="model-name" maxlength="96">
+    </div>
+    <p id="model-error" role="alert"></p>
+    <div class="actions"><button id="cancel-model" autofocus>Cancel</button><button id="confirm-model">Use mapping</button></div>
+  </dialog>
   <dialog id="test-dialog" aria-labelledby="test-title" aria-describedby="test-warning">
     <h2 id="test-title">Test monitor inputs</h2>
     <p id="test-warning">Tests switch the display and may hide this app. Inspect the monitor's Source indicator, return to this PC manually, and report what actually happened. Each approved step sends one command, with no automatic retry or guaranteed restore. Readbacks do not confirm a physical input.</p>
@@ -100,6 +143,7 @@
       <button id="test-send">Test selected input</button>
       <button id="test-worked">I saw this physical input</button>
       <button id="test-failed">Confirmed no change</button>
+      <button id="test-skip">Not sure / skip</button>
     </div>
     <label class="setting-row"><span>Hide confirmed nonworking inputs in the proposed configuration.</span><input id="test-hide-failures" type="checkbox"></label>
     <div class="actions"><button id="test-stop">Stop / close</button><button id="test-apply">Review proposed configuration</button></div>

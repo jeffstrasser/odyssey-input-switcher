@@ -35,7 +35,21 @@ internal sealed class InputTestSession
     public List<InputTestCandidate> Candidates { get; set; } = [];
 }
 
-internal sealed record MonitorInputInquiry(MonitorProfile? Advertised, uint? Current, List<string> Diagnostics);
+internal sealed record MonitorInputInquiry(MonitorProfile? Advertised, uint? Current, List<string> Diagnostics)
+{
+    internal string Summary()
+    {
+        string advertised = Advertised is null
+            ? "Advertised inputs: unavailable; existing inputs are unchanged."
+            : "Advertised inputs (unverified): " +
+                string.Join(", ", Advertised.Inputs.Select(input => input.Value)) + ".";
+        string current = Current is uint value
+            ? $"Current input reported: 0x{value:X4}."
+            : "Current input: unavailable.";
+        return advertised + "\r\n" + current +
+            " A reported current input is an unverified candidate, not a list of all inputs or proof of a physical port. See Diagnostics for inquiry details.";
+    }
+}
 
 internal static class InputTesting
 {
@@ -56,6 +70,7 @@ internal static class InputTesting
                 var copy = Clone(new MonitorProfile { Inputs = [candidate] }).Inputs[0];
                 if (merged.Inputs.Any(input => input.Id == copy.Id))
                     copy.Id = Guid.NewGuid().ToString("N");
+                copy.Name = MonitorProfiles.NextInputName(merged.Inputs.Select(input => input.Name));
                 merged.Inputs.Add(copy);
             }
         MonitorProfiles.Validate(merged);
@@ -310,5 +325,40 @@ internal static class InputTesting
                 input.Visible = false;
         }
         return Clone(proposed);
+    }
+
+    internal static MonitorProfile ValidatedConfiguration(InputTestSession session, MonitorProfile baseline)
+    {
+        MonitorProfiles.Validate(session.Original);
+        MonitorProfiles.Validate(baseline);
+        foreach (var candidate in session.Candidates)
+        {
+            if (!InputValue.TryParse(candidate.Input.Value, out uint tested))
+                throw new InvalidOperationException("The test candidate has an invalid input value.");
+            foreach (var attempt in candidate.Attempts)
+                ValidateEvidence(attempt, tested);
+        }
+        var validated = new MonitorProfile { Source = InputConfigurationSource.UserConfigured };
+        foreach (var original in session.Original.Inputs)
+        {
+            bool hasValue = InputValue.TryParse(original.Value, out uint value);
+            var candidate = hasValue ? session.Candidates.FirstOrDefault(item =>
+                InputValue.TryParse(item.Input.Value, out uint tested) && tested == value) : null;
+            if (candidate?.Outcome == InputTestOutcome.ConfirmedNotWorking)
+                continue;
+            if (candidate?.Outcome == InputTestOutcome.ConfirmedWorking)
+            {
+                var input = Clone(new() { Inputs = [original] }).Inputs[0];
+                input.Name = original.Id == candidate.Input.Id ? candidate.Input.Name : original.Name;
+                input.TestEvidence = candidate.Attempts.ToList();
+                validated.Inputs.Add(input);
+            }
+            else if (baseline.CanSwitch && baseline.Inputs.FirstOrDefault(input => input.Id == original.Id &&
+                (hasValue ? InputValue.TryParse(input.Value, out uint saved) && saved == value
+                    : input.Value.Trim() == original.Value.Trim())) is { } previous)
+                validated.Inputs.Add(Clone(new() { Inputs = [previous] }).Inputs[0]);
+        }
+        MonitorProfiles.Validate(validated);
+        return Clone(validated);
     }
 }
