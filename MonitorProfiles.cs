@@ -42,6 +42,21 @@ internal static class MonitorProfiles
         return $"Input {number}";
     }
 
+    internal static MonitorProfile PrepareEditedProfile(MonitorProfile edited, MonitorProfile? previous)
+    {
+        foreach (var input in edited.Inputs)
+        {
+            input.TestEvidence = [];
+            var old = previous?.Inputs.FirstOrDefault(item => item.Id == input.Id);
+            if (old is not null && InputValue.TryParse(old.Value, out uint oldValue) &&
+                InputValue.TryParse(input.Value, out uint newValue) && oldValue == newValue &&
+                old.Name == input.Name)
+                input.TestEvidence = old.TestEvidence;
+        }
+        Validate(edited);
+        return InputTesting.Clone(edited);
+    }
+
     internal static MonitorProfileDiscovery GetOrDiscover(IMonitorConnection monitor, string? identity,
         IReadOnlyDictionary<string, MonitorProfile> profiles)
     {

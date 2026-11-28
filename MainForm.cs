@@ -172,6 +172,32 @@ internal sealed class MainForm : Form
     private bool explainedTray;
     private bool startInTray;
     private bool initializationQueued;
+    private readonly bool useWebUi;
+    private WebUiHost? webUi;
+    private bool webUiReady;
+    private bool webInitializationFailed;
+    private int webStateGeneration;
+    private int webProfileRevision;
+    private int webProfileMonitorRevision;
+    private string webError = "";
+    private int webConfirmationId;
+    private WebSwitchConfirmation? webConfirmation;
+    private TaskCompletionSource<(DialogResult Result, bool SuppressFuture)>? webConfirmationResult;
+    private readonly TaskCompletionSource<bool> webReadyResult = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int webUpdateConfirmationId;
+    private WebUpdateConfirmation? webUpdateConfirmation;
+    private TaskCompletionSource<bool>? webUpdateConfirmationResult;
+    private WebInputTestController? webInputTests;
+    private int webInputTestId;
+    private bool webInputTestsStopping;
+    private WebModelDialog? webModelDialog;
+    private TaskCompletionSource<MonitorModelEntry?>? webModelDialogResult;
+    private MonitorModelEntry[] webModelEntries = [];
+    private MonitorProfile? webCustomModelMapping;
+    private int webModelDialogId;
+    private int webNavigationRevision;
+    private string webSettingsTab = "general";
+    private int? webPendingSettingsTab;
     private readonly string windowPositionPath;
     private WindowLocation? normalLocation;
     private bool placementLoaded;
@@ -184,18 +210,20 @@ internal sealed class MainForm : Form
     private string InputNamesPath => Path.Combine(SettingsDirectory, "input-names.json");
     private string InputVisibilityPath => Path.Combine(SettingsDirectory, "input-visibility.json");
     private NativeMonitor? SelectedMonitor => !stale ? monitors.SelectedItem as NativeMonitor : null;
+    private Form SettingsOwner => useWebUi && !webInitializationFailed ? this : advanced;
     internal event EventHandler? InitializationCompleted;
 
     internal MainForm(bool startInTray = false, TimeProvider? clock = null,
         Func<ReleaseUpdater>? updaterFactory = null, string? windowPositionPath = null,
         string? settingsDirectory = null,
         Func<IMonitorConnection, Func<bool>, CancellationToken, Task<MonitorInputInquiry>>? queryInputs = null,
-        Func<InputTestDialog, Form, DialogResult>? showInputTests = null)
+        Func<InputTestDialog, Form, DialogResult>? showInputTests = null, bool useWebUi = false)
     {
         this.startInTray = startInTray;
         this.queryInputs = queryInputs ?? ((monitor, current, cancellation) =>
             InputTesting.QueryAsync(monitor, current, cancellation));
         this.showInputTests = showInputTests ?? ((dialog, owner) => dialog.ShowDialog(owner));
+        this.useWebUi = useWebUi;
         SettingsDirectory = settingsDirectory ?? AppPaths.SettingsDirectory(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
         string logRoot = settingsDirectory ?? Path.Combine(
@@ -244,35 +272,8 @@ internal sealed class MainForm : Form
         diagnostics.Click += async (_, _) => await DiagnosticsAsync();
         confirmSwitch.CheckedChanged += (_, _) => SaveConfirmationPreference();
         detailedLogging.CheckedChanged += (_, _) => SaveLoggingPreference();
-        openLogFolder.Click += (_, _) =>
-        {
-            try
-            {
-                using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
-                    Path.GetDirectoryName(communicationLog.FilePath)!) { UseShellExecute = true });
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-                System.ComponentModel.Win32Exception or InvalidOperationException)
-            {
-                ReportSettingsFailure(error);
-            }
-        };
-        runAtStartup.Click += (_, _) =>
-        {
-            try
-            {
-                StartupRegistration.SetEnabled(runAtStartup.Checked);
-                RefreshStartupSetting();
-                Append(runAtStartup.Checked ? "Enabled Windows startup in the system tray."
-                    : "Disabled Windows startup.");
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-                System.Security.SecurityException or InvalidOperationException)
-            {
-                runAtStartup.Checked = !runAtStartup.Checked;
-                ReportSettingsFailure(error);
-            }
-        };
+        openLogFolder.Click += (_, _) => OpenLogFolder();
+        runAtStartup.Click += (_, _) => ApplyStartupSetting();
         refreshTimer.Tick += async (_, _) =>
         {
             if (busy || confirming || exiting)
@@ -291,7 +292,12 @@ internal sealed class MainForm : Form
         VisibleChanged += (_, _) =>
         {
             if (!Visible)
+            {
                 SaveWindowPosition();
+                CancelWebConfirmation();
+                CancelWebUpdateConfirmation();
+                StopWebInputTests();
+            }
         };
         FormClosing += (_, e) =>
         {
@@ -321,6 +327,10 @@ internal sealed class MainForm : Form
             SetScaledMinimumSize();
             RestoreWindowPosition();
         };
+        status.TextChanged += (_, _) => PublishWebState();
+        allInputsHidden.TextChanged += (_, _) => PublishWebState();
+        errorStatus.TextChanged += (_, _) => PublishWebState();
+        errorPanel.VisibleChanged += (_, _) => PublishWebState();
         UpdateControls();
     }
 
@@ -336,6 +346,37 @@ internal sealed class MainForm : Form
             MouseDownBackColor = primary ? Color.FromArgb(15, 48, 119) : Color.FromArgb(218, 229, 246)
         }
     };
+
+    private void OpenLogFolder()
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                Path.GetDirectoryName(communicationLog.FilePath)!) { UseShellExecute = true });
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            ReportSettingsFailure(error);
+        }
+    }
+
+    private void ApplyStartupSetting()
+    {
+        try
+        {
+            StartupRegistration.SetEnabled(runAtStartup.Checked);
+            RefreshStartupSetting();
+            Append(runAtStartup.Checked ? "Enabled Windows startup in the system tray."
+                : "Disabled Windows startup.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            System.Security.SecurityException or InvalidOperationException)
+        {
+            runAtStartup.Checked = !runAtStartup.Checked;
+            ReportSettingsFailure(error);
+        }
+    }
 
     private static TableLayoutPanel MakeSettingsActions()
     {
@@ -408,6 +449,561 @@ internal sealed class MainForm : Form
     {
         base.OnShown(e);
         RestoreWindowPosition();
+        if (useWebUi && webUi is null)
+            _ = InitializeWebUiAsync();
+    }
+
+    private async Task InitializeWebUiAsync()
+    {
+        var host = new WebUiHost { Dock = DockStyle.Fill, Visible = false };
+        webUi = host;
+        host.CommandReceived += HandleWebCommand;
+        host.Failed += error => RestoreNativeUi(error);
+        Controls.Add(host);
+        try
+        {
+            await host.InitializeAsync(Path.Combine(SettingsDirectory, "webview2"));
+        }
+        catch (ObjectDisposedException) when (host.IsDisposed)
+        {
+        }
+        catch (Exception error) when (error is InvalidOperationException or IOException or
+            UnauthorizedAccessException or System.Runtime.InteropServices.COMException or
+            Microsoft.Web.WebView2.Core.WebView2RuntimeNotFoundException)
+        {
+            RestoreNativeUi(error);
+        }
+    }
+
+    private void RestoreNativeUi(Exception error)
+    {
+        if (resourcesDisposed)
+            return;
+        CancelWebConfirmation();
+        CancelWebUpdateConfirmation();
+        StopWebInputTests();
+        webReadyResult.TrySetResult(false);
+        webUiReady = false;
+        webInitializationFailed = true;
+        if (webUi is not null)
+        {
+            Controls.Remove(webUi);
+            webUi.Dispose();
+            webUi = null;
+        }
+        Controls.OfType<TableLayoutPanel>().Single().Visible = true;
+        menuBar.Visible = true;
+        AutoSize = true;
+        ReportError(error, ErrorContext.Settings, "Web interface failed", showDialog: false);
+        if (webPendingSettingsTab is int pendingTab)
+        {
+            webPendingSettingsTab = null;
+            ShowSettings(pendingTab == 0 ? null : advancedTabs.TabPages[pendingTab - 1]);
+        }
+        PresentMonitorSetup();
+    }
+
+    private async void HandleWebCommand(WebUiCommand command)
+    {
+        if (resourcesDisposed || exiting)
+            return;
+        try
+        {
+            if (command.Kind == WebUiCommandKind.Ready)
+            {
+                if (!webUiReady && webUi is not null)
+                {
+                    webUiReady = true;
+                    Controls.OfType<TableLayoutPanel>().Single().Visible = false;
+                    menuBar.Visible = false;
+                    AutoSize = false;
+                    ClientSize = new Size((int)Math.Ceiling(440 * DeviceDpi / 96d),
+                        (int)Math.Ceiling(490 * DeviceDpi / 96d));
+                    webUi.Visible = true;
+                    webUi.BringToFront();
+                    webReadyResult.TrySetResult(true);
+                }
+                webPendingSettingsTab = null;
+                PublishWebState();
+                PresentMonitorSetup();
+                return;
+            }
+            if (command.Generation is int generation && generation != webStateGeneration)
+                throw new InvalidOperationException("The display list changed. Please select an action again.");
+            switch (command.Kind)
+            {
+                case WebUiCommandKind.Refresh:
+                    if (!refresh.Enabled)
+                        throw new InvalidOperationException("Refresh is unavailable while an operation is in progress.");
+                    QueueRefresh("Manual refresh");
+                    break;
+                case WebUiCommandKind.SelectMonitor:
+                    if (!monitors.Enabled || command.Index is not int monitorIndex || monitorIndex >= monitors.Items.Count)
+                        throw new InvalidOperationException("The selected monitor is unavailable.");
+                    monitors.SelectedIndex = monitorIndex;
+                    break;
+                case WebUiCommandKind.SwitchInput:
+                    if (command.Index is not int inputIndex || inputIndex >= switches.Length || !switches[inputIndex].Enabled)
+                        throw new InvalidOperationException("The selected input is unavailable.");
+                    await SwitchAsync(inputIndex);
+                    break;
+                case WebUiCommandKind.SetStartup:
+                    if (!runAtStartup.Enabled || command.Checked is not bool startup)
+                        throw new InvalidOperationException("Startup settings are unavailable.");
+                    if (runAtStartup.Checked != startup)
+                    {
+                        runAtStartup.Checked = startup;
+                        ApplyStartupSetting();
+                    }
+                    PublishWebState();
+                    break;
+                case WebUiCommandKind.SetConfirmation:
+                    if (!confirmSwitch.Enabled || !preferencesStoreAvailable || command.Checked is not bool confirmation)
+                        throw new InvalidOperationException("Confirmation settings are unavailable.");
+                    confirmSwitch.Checked = confirmation;
+                    PublishWebState();
+                    break;
+                case WebUiCommandKind.SetLogging:
+                    if (!detailedLogging.Enabled || command.Checked is not bool logging)
+                        throw new InvalidOperationException("Logging settings are unavailable.");
+                    detailedLogging.Checked = logging;
+                    PublishWebState();
+                    break;
+                case WebUiCommandKind.SaveDefault:
+                    if (!saveDefault.Enabled)
+                        throw new InvalidOperationException("The selected monitor cannot be saved as default.");
+                    SaveDefault();
+                    break;
+                case WebUiCommandKind.ClearDefault:
+                    if (!clearDefault.Enabled)
+                        throw new InvalidOperationException("There is no default monitor to clear.");
+                    SaveDefault(clear: true);
+                    break;
+                case WebUiCommandKind.ReadDiagnostics:
+                    if (!diagnostics.Enabled)
+                        throw new InvalidOperationException("Select a monitor before reading diagnostics.");
+                    await DiagnosticsAsync();
+                    break;
+                case WebUiCommandKind.CheckUpdates:
+                    if (!settingsUpdate.Enabled)
+                        throw new InvalidOperationException("An update check is unavailable right now.");
+                    await CheckForUpdatesAsync(manual: true);
+                    break;
+                case WebUiCommandKind.OpenLogFolder:
+                    if (!openLogFolder.Enabled)
+                        throw new InvalidOperationException("The communication log folder is unavailable.");
+                    OpenLogFolder();
+                    break;
+                case WebUiCommandKind.DismissError:
+                    webError = "";
+                    errorPanel.Visible = false;
+                    PublishWebState();
+                    break;
+                case WebUiCommandKind.SaveInputs:
+                    ApplyWebInputDraft(command, requireReview: true);
+                    SaveMonitorProfile();
+                    break;
+                case WebUiCommandKind.QueryInputs:
+                    ApplyWebInputDraft(command, requireReview: false);
+                    await QueryAndValidateInputsAsync();
+                    break;
+                case WebUiCommandKind.StartInputTests:
+                case WebUiCommandKind.ResumeInputTests:
+                    ApplyWebInputDraft(command, requireReview: false);
+                    await QueryAndValidateInputsAsync(resume: command.Kind == WebUiCommandKind.ResumeInputTests);
+                    break;
+                case WebUiCommandKind.ExportSettings:
+                    if (!exportSettings.Enabled)
+                        throw new InvalidOperationException("Settings backup is unavailable right now.");
+                    ExportSettingsBackup();
+                    break;
+                case WebUiCommandKind.BrowseModels:
+                    if (!browseModels.Enabled)
+                        throw new InvalidOperationException("Model browsing is unavailable right now.");
+                    await BrowseMonitorModelsAsync();
+                    break;
+                case WebUiCommandKind.SaveCustomModel:
+                    ApplyWebInputDraft(command, requireReview: true);
+                    await SaveCustomModelAsync();
+                    break;
+                case WebUiCommandKind.ChooseLibraryModel:
+                    if (webModelDialog is not { Naming: false } choosing || command.RequestId != choosing.Id ||
+                        command.Index is not int modelIndex || modelIndex >= webModelEntries.Length)
+                        throw new InvalidOperationException("The model selection is no longer active.");
+                    webModelDialogResult?.TrySetResult(webModelEntries[modelIndex]);
+                    break;
+                case WebUiCommandKind.NameLibraryModel:
+                    if (webModelDialog is not { Naming: true } naming || command.RequestId != naming.Id ||
+                        webCustomModelMapping is null)
+                        throw new InvalidOperationException("The custom model form is no longer active.");
+                    var named = new MonitorModelEntry(command.Manufacturer ?? "", command.Model ?? "", webCustomModelMapping);
+                    MonitorModelLibrary.Validate(named);
+                    webModelDialogResult?.TrySetResult(named);
+                    break;
+                case WebUiCommandKind.CancelModelDialog:
+                    if (webModelDialog is null || command.RequestId != webModelDialog.Id)
+                        throw new InvalidOperationException("The model form is no longer active.");
+                    webModelDialogResult?.TrySetResult(null);
+                    break;
+                case WebUiCommandKind.ApplyModelProfile:
+                    if (!modelProfileChoice.Enabled || command.Index is not int profileIndex ||
+                        profileIndex >= modelProfileChoice.Items.Count)
+                        throw new InvalidOperationException("The model profile is unavailable.");
+                    modelProfileChoice.SelectedIndex = profileIndex;
+                    var chosenProfile = (DdcControlProfile)modelProfileChoice.SelectedItem!;
+                    bool overwriteApproved = false;
+                    if (activeProfile?.Configured == true)
+                    {
+                        var approval = await ShowWebModelDialogAsync(
+                            [new MonitorModelEntry(chosenProfile.Id[..3], chosenProfile.Name, chosenProfile.Profile)], null);
+                        if (approval is null)
+                            break;
+                        overwriteApproved = true;
+                    }
+                    if (SelectedMonitor is { } chosenMonitor)
+                        ApplyModelMapping(chosenMonitor, chosenProfile.Profile, overwriteApproved);
+                    break;
+                case WebUiCommandKind.RetryModelDatabase:
+                    if (!retryDatabase.Enabled)
+                        throw new InvalidOperationException("The database retry is unavailable.");
+                    await RetryModelDatabaseAsync();
+                    break;
+                case WebUiCommandKind.SendInputTest:
+                    var testing = RequireWebInputTests(command);
+                    try
+                    {
+                        if (testing.Sequential)
+                        {
+                            if (testing.ActiveIndex >= 0 && testing.ActiveIndex != command.Index)
+                                throw new InvalidOperationException("This input is no longer selected for testing.");
+                            await testing.RunSequenceAsync(command.Checked == true);
+                        }
+                        else
+                            await testing.RunAsync(command.Index ?? -1, command.Checked == true);
+                    }
+                    finally
+                    {
+                        if (webInputTests == testing && webInputTestsStopping)
+                            FinishWebInputTests();
+                    }
+                    break;
+                case WebUiCommandKind.ObserveInputTest:
+                    var observing = RequireWebInputTests(command);
+                    if (observing.Sequential && observing.ActiveIndex != command.Index)
+                        throw new InvalidOperationException("This input is no longer awaiting observation.");
+                    observing.Observe(command.Index ?? -1, command.Accepted == true,
+                        command.Observation ?? "");
+                    if (observing.Sequential)
+                        await observing.RunSequenceAsync(true);
+                    break;
+                case WebUiCommandKind.SkipInputTest:
+                    await RequireWebInputTests(command).SkipAsync(command.Index ?? -1);
+                    break;
+                case WebUiCommandKind.ApplyInputTests:
+                    var proposal = RequireWebInputTests(command).Propose(command.Checked == true);
+                    var monitor = profileMonitor;
+                    var identity = profileIdentity;
+                    FinishWebInputTests();
+                    RenderMonitorProfile(proposal, identity, monitor);
+                    SetStatus("Test proposal loaded. Review it, then save; previous settings remain unchanged.");
+                    break;
+                case WebUiCommandKind.StopInputTests:
+                    RequireWebInputTests(command);
+                    StopWebInputTests();
+                    break;
+                case WebUiCommandKind.RestoreInputs:
+                    if (!profileGrid.Enabled || profileIdentity is null || SelectedMonitor != profileMonitor)
+                        throw new InvalidOperationException("Previous inputs are unavailable for this monitor.");
+                    RestorePreviousProfile();
+                    break;
+                case WebUiCommandKind.ImportPreviousInputs:
+                    if (!profileGrid.Enabled || legacyProfile is null || SelectedMonitor != profileMonitor)
+                        throw new InvalidOperationException("Previous settings are unavailable for this monitor.");
+                    UseLegacyProfile(usePreset: false);
+                    break;
+                case WebUiCommandKind.ImportPresetInputs:
+                    if (!profileGrid.Enabled || SelectedMonitor is null || SelectedMonitor != profileMonitor)
+                        throw new InvalidOperationException("The preset is unavailable for this monitor.");
+                    UseLegacyProfile(usePreset: true);
+                    break;
+                case WebUiCommandKind.ConfirmInput:
+                    if (webConfirmation is null || command.RequestId != webConfirmation.Id ||
+                        command.Accepted is not bool accepted || command.Checked is not bool suppress)
+                        throw new InvalidOperationException("The switch confirmation is no longer active.");
+                    webConfirmationResult?.TrySetResult((accepted ? DialogResult.Yes : DialogResult.Cancel, suppress));
+                    break;
+                case WebUiCommandKind.ConfirmUpdate:
+                    if (webUpdateConfirmation is null || command.RequestId != webUpdateConfirmation.Id ||
+                        command.Accepted is not bool install)
+                        throw new InvalidOperationException("The update confirmation is no longer active.");
+                    webUpdateConfirmationResult?.TrySetResult(install);
+                    break;
+                case WebUiCommandKind.Exit:
+                    ExitApplication();
+                    break;
+            }
+        }
+        catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            if (resourcesDisposed || exiting)
+            {
+                System.Diagnostics.Trace.TraceError("Web action failed during shutdown: {0}", error);
+                return;
+            }
+            if (webInputTests is not null)
+            {
+                Append("Input test paused: " + error);
+                webInputTests.ReportError(error.Message);
+            }
+            else
+                webUi?.SendState(new { error = error.Message });
+        }
+    }
+
+    private void PublishWebState()
+    {
+        if (!webUiReady || webUi is null || resourcesDisposed)
+            return;
+        webStateGeneration++;
+        webUi.SendState(new
+        {
+            generation = webStateGeneration,
+            monitors = monitors.Items.Cast<NativeMonitor>().Select(monitor => monitor.DisplayName).ToArray(),
+            selectedIndex = monitors.SelectedIndex,
+            canSelect = monitors.Enabled,
+            canRefresh = refresh.Enabled,
+            monitorStatus = defaultLabel.Text,
+            status = status.Text,
+            inputs = switches.Select((button, index) => new
+            {
+                index, name = button.Text, visible = visibleInputs[index], enabled = button.Enabled
+            }).ToArray(),
+            emptyMessage = visibleInputs.Any(visible => visible) ? "" : allInputsHidden.Text,
+            error = webError,
+            startup = runAtStartup.Checked,
+            canSetStartup = runAtStartup.Enabled,
+            askBeforeSwitching = confirmSwitch.Checked,
+            canSetConfirmation = confirmSwitch.Enabled && preferencesStoreAvailable,
+            logging = detailedLogging.Checked,
+            canSetLogging = detailedLogging.Enabled,
+            canSaveDefault = saveDefault.Enabled,
+            canClearDefault = clearDefault.Enabled,
+            canReadDiagnostics = diagnostics.Enabled,
+            canCheckUpdates = settingsUpdate.Enabled,
+            canOpenLogFolder = openLogFolder.Enabled,
+            canExportSettings = exportSettings.Enabled,
+            canBrowseModels = browseModels.Enabled,
+            canRetryModelDatabase = retryDatabase.Enabled,
+            canChooseModel = modelProfileChoice.Enabled,
+            modelProfiles = modelProfileChoice.Items.Cast<DdcControlProfile>().Select(item => item.ToString()).ToArray(),
+            selectedModelProfile = modelProfileChoice.SelectedIndex,
+            modelProfileStatus = modelProfileStatus.Text,
+            inquiryResult = inquiryResult.Visible ? inquiryResult.Text : "",
+            monitorDetails = settingsMonitor.Text,
+            loggingStatus = loggingStatus.Text,
+            diagnosticSummary = diagnosticSummary.Text,
+            diagnosticLog = log.Text,
+            version = ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion),
+            architecture = RuntimeInformation.ProcessArchitecture.ToString(),
+            profileRevision = webProfileRevision,
+            profileMonitorRevision = webProfileMonitorRevision,
+            canEditInputs = profileGrid.Enabled && activeProfile is not null,
+            canImportPreviousInputs = profileGrid.Enabled && activeProfile is not null && legacyProfile is not null,
+            canRestoreInputs = profileGrid.Enabled && activeProfile is not null && profileIdentity is not null &&
+                File.Exists(ProfileRecoveryPath),
+            profileReviewed = reviewInputs.Checked,
+            profileExplanation = profileExplanation.Text,
+            profileInputs = profileGrid.Rows.Cast<DataGridViewRow>().Where(row => !row.IsNewRow).Select(row => new
+            {
+                id = row.Tag as string ?? "", name = Convert.ToString(row.Cells[0].Value) ?? "",
+                value = Convert.ToString(row.Cells[1].Value) ?? "",
+                visible = row.Cells[2].Value is not bool visible || visible,
+                evidence = Convert.ToString(row.Cells[3].Value) ?? ""
+            }).ToArray(),
+            confirmation = webConfirmation,
+            modelDialog = webModelDialog,
+            updateConfirmation = webUpdateConfirmation,
+            inputTests = webInputTests is null ? null : new
+            {
+                id = webInputTestId,
+                running = webInputTests.Running,
+                stopping = webInputTestsStopping,
+                connected = webInputTests.Connected,
+                journalAvailable = webInputTests.JournalAvailable,
+                status = webInputTests.Status,
+                candidates = webInputTests.Session.Candidates.Select(candidate => new
+                {
+                    name = candidate.Input.Name, value = candidate.Input.Value, outcome = candidate.Outcome.ToString(),
+                    diagnostics = candidate.Attempts.LastOrDefault()?.Diagnostics.ToArray() ?? [],
+                    attempts = candidate.Attempts.Count,
+                    canConfirmWorked = candidate.Attempts.LastOrDefault() is
+                        { WriteAttempted: true, Outcome: InputTestOutcome.Inconclusive, Before: not null } attempt &&
+                        attempt.Before != attempt.Value,
+                    canConfirmFailed = webInputTests.Connected && candidate.Attempts.LastOrDefault() is
+                        { WriteAttempted: true, WriteAccepted: true, Outcome: InputTestOutcome.Inconclusive,
+                          Before: not null, After: not null } failed &&
+                        failed.Before != failed.Value && failed.Before == failed.After
+                }).ToArray(),
+                sequential = webInputTests.Sequential,
+                completed = webInputTests.Completed,
+                activeIndex = webInputTests.ActiveIndex,
+                canApply = webInputTests.Session.Candidates.Any(candidate => candidate.Attempts.Count > 0)
+            },
+            navigationRevision = webNavigationRevision,
+            settingsTab = webSettingsTab
+        });
+    }
+
+    private void CancelWebConfirmation()
+    {
+        webModelDialogResult?.TrySetResult(null);
+        webConfirmationResult?.TrySetResult((DialogResult.Cancel, preferences.SuppressSwitchConfirmation));
+    }
+
+    private void CancelWebUpdateConfirmation() => webUpdateConfirmationResult?.TrySetResult(false);
+
+    private WebInputTestController RequireWebInputTests(WebUiCommand command)
+    {
+        if (webInputTests is null || command.RequestId != webInputTestId || webInputTestsStopping)
+            throw new InvalidOperationException("The input test session is no longer active.");
+        return webInputTests;
+    }
+
+    private void StartWebInputTests(WebUiCommand command)
+    {
+        NativeMonitor? selectedMonitor = SelectedMonitor;
+        if (webInputTests is not null || selectedMonitor is null || profileIdentity is null)
+            throw new InvalidOperationException("Input testing requires a selected monitor with an unambiguous identity.");
+        ApplyWebInputDraft(command, requireReview: false);
+        var editor = ReadProfileEditor();
+        string path = TestSessionPath;
+        InputTestSession session;
+        if (command.Kind == WebUiCommandKind.ResumeInputTests)
+        {
+            session = InputTesting.Load(path, profileIdentity);
+            InputTesting.Propose(session, false, editor);
+        }
+        else
+        {
+            var selected = command.Inputs!.Select((input, index) => (input, index))
+                .Where(item => item.input.Test)
+                .Select(item => (string)profileGrid.Rows[item.index].Tag!).ToArray();
+            session = InputTesting.Create(profileIdentity, editor, selected);
+            if (File.Exists(path))
+                File.Copy(path, path + "." + DateTime.UtcNow.ToString("yyyyMMddHHmmss") +
+                    "." + Guid.NewGuid().ToString("N") + ".previous.json");
+        }
+        InputTesting.Save(path, session);
+        int generation = displayGeneration;
+        bool Current() => !exiting && !stale && generation == displayGeneration &&
+            profileMonitor == selectedMonitor && SelectedMonitor == selectedMonitor;
+        webInputTestId++;
+        webInputTestsStopping = false;
+        webInputTests = new WebInputTestController(session, selectedMonitor, Current,
+            () => InputTesting.Save(path, session), editor, PublishWebState);
+        confirming = true;
+        UpdateControls();
+    }
+
+    private void StopWebInputTests()
+    {
+        if (webInputTests is null)
+            return;
+        webInputTestsStopping = true;
+        webInputTests.Stop();
+        if (!webInputTests.Running)
+            FinishWebInputTests();
+        else
+            PublishWebState();
+    }
+
+    private void FinishWebInputTests()
+    {
+        if (webInputTests is null || webInputTests.Running)
+            return;
+        webInputTests.Dispose();
+        webInputTests = null;
+        webInputTestsStopping = false;
+        confirming = false;
+        UpdateControls();
+        if (refreshPending)
+            refreshTimer.Start();
+        if (closeWhenIdle)
+            Close();
+    }
+
+    private async Task<bool> EnsureWebUiReadyAsync()
+    {
+        if (!useWebUi || resourcesDisposed)
+            return false;
+        if (!Visible || startInTray)
+            ShowMainWindow();
+        if (webInitializationFailed)
+            return false;
+        if (webUiReady)
+            return true;
+        ShowMainWindow();
+        if (webUi is null)
+            _ = InitializeWebUiAsync();
+        try { return await webReadyResult.Task.WaitAsync(TimeSpan.FromSeconds(15), updateCancellation.Token); }
+        catch (TimeoutException)
+        {
+            RestoreNativeUi(new InvalidOperationException("The web interface did not become ready."));
+            return false;
+        }
+        catch (OperationCanceledException) when (updateCancellation.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    private async Task<(DialogResult Result, bool SuppressFuture)> ConfirmInputSwitchAsync(
+        NativeMonitor monitor, int index, uint value)
+    {
+        bool ready = await EnsureWebUiReadyAsync();
+        if (exiting || (useWebUi && !Visible))
+            return (DialogResult.Cancel, preferences.SuppressSwitchConfirmation);
+        if (!ready)
+        {
+            return ConfirmInputSwitch(monitor, index, value);
+        }
+        webConfirmation = new WebSwitchConfirmation(++webConfirmationId, displayNames[index], monitor.DisplayName, value);
+        webConfirmationResult = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        PublishWebState();
+        try { return await webConfirmationResult.Task; }
+        finally
+        {
+            webConfirmation = null;
+            webConfirmationResult = null;
+            PublishWebState();
+        }
+    }
+
+    private void ApplyWebInputDraft(WebUiCommand command, bool requireReview)
+    {
+        if (!profileGrid.Enabled || activeProfile is null || SelectedMonitor != profileMonitor ||
+            command.Inputs is null || command.Checked is null)
+            throw new InvalidOperationException("Select a monitor before editing its input settings.");
+        if (requireReview && command.Checked != true)
+            throw new InvalidOperationException("Confirm that you reviewed the input settings before saving.");
+        var edited = new MonitorProfile
+        {
+            Inputs = command.Inputs.Select(input => new MonitorInput
+            {
+                Id = input.Id.Length == 0 ? Guid.NewGuid().ToString("N") : input.Id,
+                Name = input.Name.Trim(),
+                Value = input.Value.Trim(),
+                Visible = input.Visible
+            }).ToList()
+        };
+        edited = MonitorProfiles.PrepareEditedProfile(edited, activeProfile);
+        profileGrid.Rows.Clear();
+        foreach (var input in edited.Inputs)
+        {
+            int row = profileGrid.Rows.Add(input.Name, input.Value, input.Visible, TestSummary(input));
+            profileGrid.Rows[row].Tag = input.Id;
+        }
+        reviewInputs.Checked = command.Checked.Value;
     }
 
     protected override void OnLocationChanged(EventArgs e)
@@ -874,15 +1470,7 @@ internal sealed class MainForm : Form
         modelProfilesTab.Controls.Add(modelLayout);
         modelProfileChoice.SelectedIndexChanged += (_, _) => UpdateModelProfileActions();
         applyModelProfile.Click += (_, _) => ApplyChosenModelProfile();
-        retryDatabase.Click += async (_, _) =>
-        {
-            await RunAsync(LoadModelDatabaseAsync, showErrors: false);
-            if (!stale && !exiting)
-            {
-                PrepareMonitorProfile(reload: true);
-                SetSelectionStatus();
-            }
-        };
+        retryDatabase.Click += async (_, _) => await RetryModelDatabaseAsync();
         advancedTabs.TabPages.Add(modelProfilesTab);
         advancedTabs.TabPages.Add(manualInputsTab);
         advancedTabs.TabPages.Add(diagnosticTab);
@@ -1024,6 +1612,15 @@ internal sealed class MainForm : Form
         ShowMainWindow();
         RefreshStartupSetting();
         UpdateControls();
+        if (useWebUi && !webInitializationFailed)
+        {
+            webSettingsTab = advancedPage is null ? "general" : advancedPage == manualInputsTab ? "inputs"
+                : advancedPage == diagnosticTab ? "diagnostics" : "advanced";
+            webNavigationRevision++;
+            webPendingSettingsTab = webUiReady ? null : advancedPage is null ? 0 : advancedTabs.TabPages.IndexOf(advancedPage) + 1;
+            PublishWebState();
+            return;
+        }
         settingsTabs.SelectedIndex = advancedPage is null ? 0 : 1;
         if (advancedPage is not null)
             advancedTabs.SelectedTab = advancedPage;
@@ -1051,6 +1648,11 @@ internal sealed class MainForm : Form
 
     private void ShowAbout()
     {
+        if (useWebUi && !webInitializationFailed)
+        {
+            ShowSettings(diagnosticTab);
+            return;
+        }
         ShowMainWindow();
         MessageBox.Show(this,
             AppName + "\r\n" +
@@ -1083,6 +1685,9 @@ internal sealed class MainForm : Form
     private void ExitApplication()
     {
         exiting = true;
+        CancelWebConfirmation();
+        CancelWebUpdateConfirmation();
+        StopWebInputTests();
         updateCancellation.Cancel();
         updateTimer.Stop();
         refreshTimer.Stop();
@@ -1106,7 +1711,7 @@ internal sealed class MainForm : Form
         }
         NativeMonitor? monitor = SelectedMonitor;
         bool selected = !busy && !confirming && !exiting && monitor is not null;
-        monitors.Enabled = !busy && !stale;
+        monitors.Enabled = !busy && !confirming && !stale && !exiting;
         refresh.Enabled = !busy && !exiting;
         settingsUpdate.Enabled = !busy && !confirming && !exiting && !checkingForUpdates;
         runAtStartup.Enabled = !busy && !exiting;
@@ -1163,6 +1768,7 @@ internal sealed class MainForm : Form
             $"Input source: {(activeProfile is null ? "none" : MonitorProfiles.Summary(activeProfile))}\r\n" +
             $"Saved default: {preferences.DefaultMonitorId ?? "none"}";
         UpdateModelProfileActions();
+        PublishWebState();
     }
 
     private string?[] CurrentIdentities() =>
@@ -1209,9 +1815,9 @@ internal sealed class MainForm : Form
 
     private void NotifyUpdateAvailable(ReleaseUpdate update)
     {
-        Append($"Version {ReleaseUpdater.FormatVersion(update.Version)} is available. Open Settings > Check for updates to upgrade.");
+        Append($"Version {ReleaseUpdater.FormatVersion(update.Version)} is available. Open Settings > Advanced > Check for updates to upgrade.");
         tray.ShowBalloonTip(5000, AppName + " update available",
-            $"Version {ReleaseUpdater.FormatVersion(update.Version)} is available. Open Settings > Check for updates.", ToolTipIcon.Info);
+            $"Version {ReleaseUpdater.FormatVersion(update.Version)} is available. Open Settings > Advanced > Check for updates.", ToolTipIcon.Info);
     }
 
     internal async Task CheckForUpdatesAsync(bool manual)
@@ -1248,7 +1854,7 @@ internal sealed class MainForm : Form
                 {
                     Append($"No newer stable release. Installed version: {ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion)}.");
                     SetStatus("No newer stable release is available.");
-                    if (manual)
+                    if (manual && !webUiReady)
                         MessageBox.Show(this, "No newer stable release is available.",
                             AppName + " updates", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
@@ -1259,13 +1865,9 @@ internal sealed class MainForm : Form
                     return;
                 }
                 ShowMainWindow();
-                if (MessageBox.Show(this,
-                    $"Version {ReleaseUpdater.FormatVersion(update.Version)} is available (installed: {ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion)}).\r\n\r\n" +
-                    "Download and install it now? The app will close and restart. Your settings will be kept.",
-                    AppName + " update available", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
-                    MessageBoxDefaultButton.Button2) != DialogResult.Yes || exiting)
+                if (!await ConfirmUpdateAsync(update) || exiting)
                 {
-                    SetStatus("Update declined. Use Settings > Check for updates... to check again.");
+                    SetStatus("Update declined. Use Settings > Advanced > Check for updates to check again.");
                     return;
                 }
                 approved = true;
@@ -1305,6 +1907,30 @@ internal sealed class MainForm : Form
             }
         });
 
+    private async Task<bool> ConfirmUpdateAsync(ReleaseUpdate update)
+    {
+        bool ready = await EnsureWebUiReadyAsync();
+        if (exiting || (useWebUi && !Visible))
+            return false;
+        if (!ready)
+            return !exiting && MessageBox.Show(this,
+                $"Version {ReleaseUpdater.FormatVersion(update.Version)} is available (installed: {ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion)}).\r\n\r\n" +
+                "Download and install it now? The app will close and restart. Your settings will be kept.",
+                AppName + " update available", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        webUpdateConfirmation = new(++webUpdateConfirmationId, ReleaseUpdater.FormatVersion(update.Version),
+            ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion));
+        webUpdateConfirmationResult = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        PublishWebState();
+        try { return await webUpdateConfirmationResult.Task; }
+        finally
+        {
+            webUpdateConfirmation = null;
+            webUpdateConfirmationResult = null;
+            PublishWebState();
+        }
+    }
+
     private void Append(string message) => log.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}\r\n");
     private void SetStatus(string message)
     {
@@ -1323,8 +1949,10 @@ internal sealed class MainForm : Form
         Append(diagnosticContext + ": " + error);
         errorStatus.Text = (guidance ?? AppErrors.Describe(error, context)) +
             "\r\nDetails are available in Settings > Advanced > Diagnostics.";
+        webError = errorStatus.Text;
         errorPanel.Visible = true;
-        if (showDialog && !startInTray && (Visible || advanced.Visible))
+        PublishWebState();
+        if (showDialog && (!useWebUi || webInitializationFailed) && !startInTray && (Visible || advanced.Visible))
             MessageBox.Show(advanced.Visible ? advanced : this, errorStatus.Text,
                 AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
@@ -1358,6 +1986,7 @@ internal sealed class MainForm : Form
     {
         if (exiting || resourcesDisposed)
             return;
+        webModelDialogResult?.TrySetResult(null);
         stale = true;
         refreshPending = true;
         monitors.SelectedIndex = -1;
@@ -1454,6 +2083,16 @@ internal sealed class MainForm : Form
         }
     }
 
+    private async Task RetryModelDatabaseAsync()
+    {
+        await RunAsync(LoadModelDatabaseAsync, showErrors: false);
+        if (!stale && !exiting)
+        {
+            PrepareMonitorProfile(reload: true);
+            SetSelectionStatus();
+        }
+    }
+
     private void SetSelectionStatus()
     {
         if (SelectedMonitor is null && switches.Length == 0)
@@ -1525,8 +2164,11 @@ internal sealed class MainForm : Form
         try
         {
             var entries = MonitorModelLibrary.Browse(modelDatabase, MonitorModelLibrary.Load(CustomModelsPath));
-            if (MonitorModelDialogs.Choose(advanced, entries) is { } chosen)
-                ApplyModelMapping(monitor, chosen.Custom ? MonitorModelLibrary.CopyManualMapping(chosen.Profile) : chosen.Profile);
+            var chosen = useWebUi && !webInitializationFailed
+                ? await ShowWebModelDialogAsync(entries, null) : MonitorModelDialogs.Choose(SettingsOwner, entries);
+            if (chosen is not null)
+                ApplyModelMapping(monitor, chosen.Custom ? MonitorModelLibrary.CopyManualMapping(chosen.Profile) : chosen.Profile,
+                    overwriteApproved: useWebUi && !webInitializationFailed);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {
@@ -1534,12 +2176,12 @@ internal sealed class MainForm : Form
         }
     }
 
-    private void ApplyModelMapping(NativeMonitor monitor, MonitorProfile profile)
+    private void ApplyModelMapping(NativeMonitor monitor, MonitorProfile profile, bool overwriteApproved = false)
     {
         if (exiting || SelectedMonitor != monitor || profileMonitor != monitor)
             return;
         string? identity = profileIdentity;
-        if (activeProfile?.Configured == true && MessageBox.Show(advanced,
+        if (!overwriteApproved && activeProfile?.Configured == true && MessageBox.Show(SettingsOwner,
             "Replace your saved inputs with this model profile? You can load the previous inputs under Manual inputs.",
             AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return;
@@ -1566,6 +2208,7 @@ internal sealed class MainForm : Form
     private void PresentMonitorSetup()
     {
         if (presentingSetup || busy || confirming || exiting || stale || inventory is null ||
+            (useWebUi && !webUiReady && !webInitializationFailed) ||
             !Visible || startInTray)
             return;
         var connected = inventory.Monitors.ToArray();
@@ -1646,6 +2289,9 @@ internal sealed class MainForm : Form
             modelProfileChoice.Items.Clear();
             modelProfileChoice.Items.AddRange(matches?.Cast<object>().ToArray() ?? []);
         }
+        if (profileMonitor != monitor || !string.Equals(profileIdentity, identity, StringComparison.Ordinal))
+            webProfileMonitorRevision++;
+        webProfileRevision++;
         activeProfile = profile;
         profileMonitor = monitor;
         profileIdentity = identity;
@@ -1786,7 +2432,7 @@ internal sealed class MainForm : Form
         saveProfile.Click += (_, _) => SaveMonitorProfile();
         AddSettingsAction(actions, saveProfile, "Save names, visibility and values for this monitor. Does not switch inputs.");
         var saveCustom = MakeButton("Save as custom model...");
-        saveCustom.Click += (_, _) => SaveCustomModel();
+        saveCustom.Click += async (_, _) => await SaveCustomModelAsync();
         AddSettingsAction(actions, saveCustom,
             "Save reviewed input names and values in the local library for reuse on other monitors.");
         var query = MakeButton("Query and validate inputs...");
@@ -1858,15 +2504,9 @@ internal sealed class MainForm : Form
                 Value = Convert.ToString(row.Cells[1].Value)?.Trim() ?? "",
                 Visible = row.Cells[2].Value is not bool show || show
             };
-            var previous = activeProfile?.Inputs.FirstOrDefault(item => item.Id == id);
-            if (previous is not null && InputValue.TryParse(previous.Value, out uint oldValue) &&
-                InputValue.TryParse(input.Value, out uint newValue) && oldValue == newValue &&
-                previous.Name == input.Name)
-                input.TestEvidence = previous.TestEvidence;
             edited.Inputs.Add(input);
         }
-        MonitorProfiles.Validate(edited);
-        return InputTesting.Clone(edited);
+        return MonitorProfiles.PrepareEditedProfile(edited, activeProfile);
     }
 
     private async Task QueryAndValidateInputsAsync(bool resume = false)
@@ -1874,6 +2514,11 @@ internal sealed class MainForm : Form
         NativeMonitor? selected = SelectedMonitor;
         if (selected is null || selected != profileMonitor || busy || confirming || exiting)
             return;
+        if (useWebUi && !webInitializationFailed)
+        {
+            await BeginWebInputValidationAsync(selected, resume);
+            return;
+        }
         try
         {
             EnsureProfileStoreAvailable();
@@ -1957,7 +2602,7 @@ internal sealed class MainForm : Form
                         if (Current())
                             RenderMonitorProfile(validated, identity, selected);
                     }, Font, Icon, baseline);
-                showInputTests(dialog, advanced);
+                showInputTests(dialog, SettingsOwner);
                 if (!validatedSaved && baseline.CanSwitch && Current())
                 {
                     RenderMonitorProfile(baseline, identity, selected, existing);
@@ -1983,6 +2628,83 @@ internal sealed class MainForm : Form
         {
             ReportError(error, ErrorContext.Settings, "Input validation failed",
                 guidance: error is InvalidOperationException ? error.Message : null);
+        }
+    }
+
+    private async Task BeginWebInputValidationAsync(NativeMonitor selected, bool resume)
+    {
+        try
+        {
+            EnsureProfileStoreAvailable();
+            var baseline = InputTesting.Clone(activeProfile ?? new MonitorProfile());
+            var existing = ReadProfileEditor();
+            int generation = displayGeneration;
+            bool Current() => !exiting && !stale && displayGeneration == generation &&
+                profileMonitor == selected && SelectedMonitor == selected;
+            if (!resume)
+            {
+                bool queried = false;
+                await RunAsync(async () =>
+                {
+                    SetStatus("Querying this monitor before input validation...");
+                    var result = await queryInputs(selected, Current, updateCancellation.Token);
+                    foreach (string line in result.Diagnostics)
+                        Append(line);
+                    if (!Current())
+                        throw new InvalidOperationException("The connection changed. No discovered values were applied.");
+                    ApplyInquiryResult(existing, result, selected);
+                    queried = true;
+                });
+                if (!queried || !Current())
+                    return;
+                existing = ReadProfileEditor();
+            }
+            if (profileIdentity is not { } identity)
+                throw new InvalidOperationException("Validation requires a unique monitor identity. Review and save the input values manually.");
+            string path = TestSessionPath;
+            InputTestSession session;
+            if (resume)
+            {
+                session = InputTesting.Load(path, identity);
+                if (!baseline.CanSwitch)
+                    InputTesting.Propose(session, false, existing);
+                else if (existing.Inputs.Any(input => !session.Original.Inputs.Any(original =>
+                    original.Id == input.Id && InputValue.TryParse(original.Value, out uint before) &&
+                    InputValue.TryParse(input.Value, out uint after) && before == after)))
+                    throw new InvalidOperationException("The input configuration changed. Start a new query and validation.");
+            }
+            else
+            {
+                var ids = existing.Inputs.Where(input => InputValue.TryParse(input.Value, out _))
+                    .GroupBy(input => { InputValue.TryParse(input.Value, out uint value); return value; })
+                    .Select(group => group.First().Id).ToArray();
+                if (ids.Length == 0)
+                {
+                    SetStatus("No input values are available to test. Check the monitor's DDC/CI setting or enter documented values.");
+                    return;
+                }
+                session = InputTesting.Create(identity, existing, ids);
+                if (File.Exists(path))
+                    File.Copy(path, path + "." + Guid.NewGuid().ToString("N") + ".previous.json");
+            }
+            InputTesting.Save(path, session);
+            bool validatedSaved = false;
+            webInputTestId++;
+            webInputTestsStopping = false;
+            webInputTests = new WebInputTestController(session, selected, Current,
+                () => InputTesting.Save(path, session), baseline, PublishWebState, saveValidated: validated =>
+                {
+                    PersistMonitorProfile(identity, validated, saveRecovery: !resume && !validatedSaved);
+                    validatedSaved = true;
+                    if (Current())
+                        RenderMonitorProfile(validated, identity, selected);
+                });
+            confirming = true;
+            UpdateControls();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException)
+        {
+            ReportError(error, ErrorContext.Settings, "Input validation failed", guidance: error.Message);
         }
     }
 
@@ -2033,7 +2755,7 @@ internal sealed class MainForm : Form
                 "Saved monitor profiles could not be loaded. Repair or back up monitor-profiles.json before saving.");
     }
 
-    private void SaveCustomModel()
+    private async Task SaveCustomModelAsync()
     {
         if (busy || confirming || exiting || SelectedMonitor is null || SelectedMonitor != profileMonitor)
             return;
@@ -2042,7 +2764,9 @@ internal sealed class MainForm : Form
             if (!reviewInputs.Checked)
                 throw new InvalidOperationException("Review the input names and values, then check the input-review box.");
             var mapping = MonitorModelLibrary.CopyManualMapping(ReadProfileEditor());
-            if (MonitorModelDialogs.NameCustom(advanced, mapping) is not { } model || exiting)
+            var model = useWebUi && !webInitializationFailed
+                ? await ShowWebModelDialogAsync([], mapping) : MonitorModelDialogs.NameCustom(SettingsOwner, mapping);
+            if (model is null || exiting)
                 return;
             MonitorModelLibrary.Validate(model);
             var models = MonitorModelLibrary.Load(CustomModelsPath);
@@ -2050,11 +2774,13 @@ internal sealed class MainForm : Form
                 item.Model.Equals(model.Model, StringComparison.OrdinalIgnoreCase));
             if (existing >= 0)
             {
-                if (MessageBox.Show(advanced, "Replace this custom model's input mapping?", AppName, MessageBoxButtons.YesNo,
+                if ((!useWebUi || webInitializationFailed) &&
+                    MessageBox.Show(SettingsOwner, "Replace this custom model's input mapping?", AppName, MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes || exiting)
                     return;
                 models[existing] = model;
             }
+
             else
                 models.Add(model);
             WriteSettings(CustomModelsPath, models);
@@ -2063,6 +2789,29 @@ internal sealed class MainForm : Form
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {
             ReportError(error, ErrorContext.Settings, "Could not save custom monitor model", guidance: error.Message);
+        }
+    }
+
+    private async Task<MonitorModelEntry?> ShowWebModelDialogAsync(MonitorModelEntry[] entries, MonitorProfile? mapping)
+    {
+        if (webModelDialog is not null || confirming || busy)
+            throw new InvalidOperationException("Another confirmation is already active.");
+        webModelEntries = entries;
+        webCustomModelMapping = mapping;
+        webModelDialogResult = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        webModelDialog = new(++webModelDialogId, mapping is not null,
+            entries.Select((entry, index) => new WebModelOption(index, entry.Manufacturer, entry.ToString())).ToArray());
+        confirming = true;
+        UpdateControls();
+        try { return await webModelDialogResult.Task; }
+        finally
+        {
+            webModelDialog = null;
+            webModelEntries = [];
+            webCustomModelMapping = null;
+            webModelDialogResult = null;
+            confirming = false;
+            UpdateControls();
         }
     }
 
@@ -2169,7 +2918,7 @@ internal sealed class MainForm : Form
             }
             else
             {
-                var confirmation = ConfirmInputSwitch(selected, index, value);
+                var confirmation = await ConfirmInputSwitchAsync(selected, index, value);
                 answer = confirmation.Result;
                 if (confirmation.SuppressFuture != preferences.SuppressSwitchConfirmation)
                 {
@@ -2534,10 +3283,10 @@ internal sealed class MainForm : Form
                 DefaultExt = "zip",
                 RestoreDirectory = true
             };
-            if (dialog.ShowDialog(advanced) != DialogResult.OK)
+            if (dialog.ShowDialog(SettingsOwner) != DialogResult.OK)
                 return;
             SettingsBackup.Export(SettingsDirectory, dialog.FileName);
-            MessageBox.Show(advanced, $"Settings backup saved to:\r\n{dialog.FileName}",
+            MessageBox.Show(SettingsOwner, $"Settings backup saved to:\r\n{dialog.FileName}",
                 AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
@@ -2647,6 +3396,10 @@ internal sealed class MainForm : Form
         {
             resourcesDisposed = true;
             exiting = true;
+            CancelWebConfirmation();
+            CancelWebUpdateConfirmation();
+            StopWebInputTests();
+            webReadyResult.TrySetResult(false);
             updateCancellation.Cancel();
             updateCancellation.Dispose();
             refreshTimer.Dispose();
@@ -2664,6 +3417,11 @@ internal sealed class MainForm : Form
         base.Dispose(disposing);
     }
 }
+
+internal sealed record WebSwitchConfirmation(int Id, string InputName, string MonitorName, uint Value);
+internal sealed record WebUpdateConfirmation(int Id, string Version, string InstalledVersion);
+internal sealed record WebModelOption(int Index, string Manufacturer, string Model);
+internal sealed record WebModelDialog(int Id, bool Naming, WebModelOption[] Options);
 
 internal sealed class InputCardButton : Button
 {

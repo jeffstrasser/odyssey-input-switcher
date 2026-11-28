@@ -61,6 +61,12 @@ if (Test-Path $localSdk) {
 if ($LASTEXITCODE -ne 0) { throw 'Monitor icon generation failed.' }
 & $dotnet run --project 'tests\SwitcherTests.csproj' -c Release
 if ($LASTEXITCODE -ne 0) { throw 'Hardware-free tests failed.' }
+& $dotnet run --project 'tests\SwitcherTests.csproj' -c Release -- --web-main-smoke
+if ($LASTEXITCODE -ne 0) { throw 'WebView2 main-window smoke test failed.' }
+& $dotnet run --project 'tests\SwitcherTests.csproj' -c Release -- --web-tray-smoke
+if ($LASTEXITCODE -ne 0) { throw 'WebView2 tray startup smoke test failed.' }
+& $dotnet run --project 'tests\SwitcherTests.csproj' -c Release -- --web-host-smoke
+if ($LASTEXITCODE -ne 0) { throw 'WebView2 host smoke test failed.' }
 $targets = @($Architecture)
 if ($Architecture -eq 'all') { $targets = @('win-x64', 'win-arm64') }
 foreach ($target in $targets) {

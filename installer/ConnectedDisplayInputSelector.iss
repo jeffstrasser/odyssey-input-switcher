@@ -85,7 +85,7 @@ begin
   LegacyInstall := PreviousInstall and
     (CompareText(Copy(PreviousName, 1, Length('Odyssey Input Switcher')), 'Odyssey Input Switcher') = 0);
   if not WizardSilent then
-    MsgBox('Close Connected Display Input Selector before installing or upgrading: use Quit in the tray menu, or Settings > Exit.' + #13#10 +
+    MsgBox('Close Connected Display Input Selector before installing or upgrading: use Quit in the tray menu, or Settings > Advanced > Quit app.' + #13#10 +
       'Installation preserves your saved settings and does not enable Windows startup.',
       mbInformation, MB_OK);
   Result := True;
