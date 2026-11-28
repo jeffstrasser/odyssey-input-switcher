@@ -83,6 +83,12 @@ internal sealed class MainForm : Form
         GridColor = Outline, EnableHeadersVisualStyles = false
     };
     private readonly Label profileExplanation = new() { AutoSize = true, Dock = DockStyle.Fill };
+    private readonly ComboBox settingsMonitorChoice = new()
+    {
+        Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Monitor to configure"
+    };
+    private bool syncingSettingsMonitor, presentingSetup;
+    private readonly Button developmentPreset = MakeButton("Use working Odyssey values");
     private readonly CheckBox reviewInputs = new()
     {
         Text = "I have reviewed these input names and values for this monitor.",
@@ -667,6 +673,29 @@ internal sealed class MainForm : Form
         diagnosticLayout.Controls.Add(diagnosticActions, 0, 1);
         diagnosticLayout.Controls.Add(log, 0, 2);
         diagnosticTab.Controls.Add(diagnosticLayout);
+        var developmentTab = new TabPage("Development")
+        {
+            BackColor = Canvas, Padding = new Padding(12)
+        };
+        var developmentLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding(12)
+        };
+        developmentLayout.Controls.Add(new Label
+        {
+            Text = "For development purposes only",
+            AutoSize = true, Dock = DockStyle.Top, Font = new Font(Font, FontStyle.Bold)
+        });
+        var developmentActions = MakeSettingsActions();
+        developmentPreset.Click += (_, _) =>
+        {
+            UseLegacyProfile(usePreset: true);
+            ShowAdvanced(1);
+        };
+        AddSettingsAction(developmentActions, developmentPreset,
+            "Owner-tested Odyssey mapping only: DisplayPort 0x0F, HDMI 0x05, Micro HDMI 0x06. Review and save before use.");
+        developmentLayout.Controls.Add(developmentActions);
+        developmentTab.Controls.Add(developmentLayout);
 
         for (int i = 0; i < inputNames.Length; i++)
         {
@@ -687,7 +716,7 @@ internal sealed class MainForm : Form
         generalLayout.Controls.Add(new Label
         {
             Text = "Make the app work your way.\r\nStartup and confirmation changes are saved immediately.\r\n" +
-                "Choose a monitor in the main window before saving it as your default.",
+                "Choose the monitor above, then save it as your default.",
             AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(3, 0, 3, 12)
         }, 0, 0);
         generalLayout.Controls.Add(runAtStartup, 0, 1);
@@ -769,9 +798,16 @@ internal sealed class MainForm : Form
             Dock = DockStyle.Fill, Padding = new Point(14, 7), AccessibleName = "Advanced settings sections"
         };
         advancedTabs.TabPages.Add(diagnosticTab);
+        advancedTabs.TabPages.Add(developmentTab);
         advancedTab.Controls.Add(advancedTabs);
         settingsTabs.TabPages.Add(advancedTab);
         advanced.Controls.Add(settingsTabs);
+        advanced.Controls.Add(settingsMonitorChoice);
+        settingsMonitorChoice.SelectedIndexChanged += (_, _) =>
+        {
+            if (!syncingSettingsMonitor)
+                monitors.SelectedIndex = settingsMonitorChoice.SelectedIndex;
+        };
         settingsReady = true;
         advanced.Layout += (_, _) => SizeSettingsWindow();
         advanced.VisibleChanged += (_, _) => SizeSettingsWindow();
@@ -803,19 +839,29 @@ internal sealed class MainForm : Form
             if (advanced.ClientSize.Width != width)
                 advanced.ClientSize = new Size(width, advanced.ClientSize.Height);
             advanced.PerformLayout();
-            int height = SettingsContentHeight(settingsTabs);
+            int selectorHeight = settingsMonitorChoice.Height;
+            int height = SettingsContentHeight(settingsTabs) + selectorHeight;
             int availableHeight = workingArea.Height - frameHeight;
             if (height > availableHeight)
-                height = SettingsContentHeight(settingsTabs, selectedOnly: true);
+                height = SettingsContentHeight(settingsTabs, selectedOnly: true) + selectorHeight;
             var page = settingsTabs.SelectedTab!;
             if (page.Controls.OfType<TabControl>().FirstOrDefault() is { } nested)
                 page = nested.SelectedTab!;
-            page.AutoScroll = height > availableHeight;
-            if (!page.AutoScroll)
-                page.AutoScrollPosition = Point.Empty;
             height = Math.Min(height, availableHeight);
             if (advanced.ClientSize.Height != height)
                 advanced.ClientSize = new Size(advanced.ClientSize.Width, height);
+            advanced.PerformLayout();
+            settingsTabs.PerformLayout();
+            page.PerformLayout();
+            var selectedContent = page.Controls.OfType<TableLayoutPanel>().Single();
+            selectedContent.PerformLayout();
+            int contentHeight = Math.Max(selectedContent.Height,
+                selectedContent.GetPreferredSize(new Size(selectedContent.Width, 0)).Height) +
+                page.Padding.Vertical;
+            page.AutoScroll = contentHeight > page.ClientSize.Height;
+            page.AutoScrollMinSize = page.AutoScroll ? new Size(0, contentHeight) : Size.Empty;
+            if (!page.AutoScroll)
+                page.AutoScrollPosition = Point.Empty;
             if (advanced.Visible)
                 advanced.Location = new Point(
                     Math.Clamp(advanced.Left, workingArea.Left, Math.Max(workingArea.Left, workingArea.Right - advanced.Width)),
@@ -842,11 +888,11 @@ internal sealed class MainForm : Form
                 int width = Math.Max(1, tabs.DisplayRectangle.Width - page.Padding.Horizontal);
                 panel.Width = width;
                 panel.PerformLayout();
-                contentHeight = panel.GetPreferredSize(new Size(width, 0)).Height;
+                contentHeight = Math.Max(panel.Height, panel.GetPreferredSize(new Size(width, 0)).Height);
             }
             height = Math.Max(height, contentHeight + page.Padding.Vertical);
         }
-        return height + tabs.Height - tabs.DisplayRectangle.Height;
+        return height + tabs.Height - (tabs.SelectedTab?.ClientSize.Height ?? tabs.DisplayRectangle.Height);
     }
 
     private void BuildTray()
@@ -889,7 +935,10 @@ internal sealed class MainForm : Form
         RefreshStartupSetting();
         UpdateControls();
         settingsTabs.SelectedIndex = tab;
-        advanced.Show(this);
+        if (tab == 2)
+            settingsTabs.TabPages[2].Controls.OfType<TabControl>().Single().SelectedIndex = 0;
+        if (!advanced.Visible)
+            advanced.Show(this);
         SizeSettingsWindow();
         var area = Screen.FromControl(this).WorkingArea;
         advanced.Location = new Point(
@@ -963,6 +1012,19 @@ internal sealed class MainForm : Form
         settingsUpdate.Enabled = !busy && !confirming && !exiting && !checkingForUpdates;
         runAtStartup.Enabled = !busy && !exiting;
         diagnostics.Enabled = selected;
+        developmentPreset.Enabled = selected;
+        settingsMonitorChoice.Enabled = !busy && !confirming && !stale && !exiting;
+        syncingSettingsMonitor = true;
+        try
+        {
+            if (!settingsMonitorChoice.Items.Cast<object>().SequenceEqual(monitors.Items.Cast<object>()))
+            {
+                settingsMonitorChoice.Items.Clear();
+                settingsMonitorChoice.Items.AddRange(monitors.Items.Cast<object>().ToArray());
+            }
+            settingsMonitorChoice.SelectedIndex = monitors.SelectedIndex;
+        }
+        finally { syncingSettingsMonitor = false; }
         profileGrid.Enabled = !busy && !confirming && !exiting && monitor is not null;
         if (profileEditorReady)
             foreach (var button in settingsTabs.TabPages[1].Controls.OfType<TableLayoutPanel>()
@@ -976,7 +1038,7 @@ internal sealed class MainForm : Form
         defaultLabel.Text = monitor is null ? "" : monitors.Items.Count == 1 ? "Selected automatically"
             : monitor.StableId is null ? "Select manually after display changes."
             : MonitorSelection.FindUnique(CurrentIdentities(), preferences.DefaultMonitorId) == monitors.SelectedIndex
-                ? "Your default monitor" : "Save this monitor as your default in Settings > General.";
+                ? "Your default monitor" : "No default saved for this monitor.";
         settingsMonitor.Text = $"Selected: {monitor?.DisplayName ?? "none"}\r\n" +
             $"Saved default: {preferences.DefaultMonitorId ?? "none"}";
         trayMonitor.Text = monitor is null ? "No monitor selected" : monitor.DisplayName;
@@ -1327,36 +1389,46 @@ internal sealed class MainForm : Form
 
     private void PresentMonitorSetup()
     {
-        if (!defaultSetupPending || busy || confirming || exiting || stale || inventory is null ||
-            preferences.DefaultMonitorId is not null || !Visible || startInTray)
+        if (presentingSetup || busy || confirming || exiting || stale || inventory is null ||
+            !Visible || startInTray)
             return;
-        int generation = displayGeneration;
         var connected = inventory.Monitors.ToArray();
-        var identities = CurrentIdentities();
-        var options = connected.Select((monitor, index) => new MonitorSetupOption(monitor.DisplayName,
-            UniqueIdentity(monitor, index, identities), connectionProfiles[monitor], monitor.Identified)).ToArray();
-        confirming = true;
-        UpdateControls();
-        DialogResult answer;
-        int selectedIndex;
-        using (var dialog = new MonitorSetupDialog(options, Font, Icon))
+        int needsInputs = Array.FindIndex(connected, monitor =>
+            connectionProfiles.TryGetValue(monitor, out var discovery) && !discovery.Profile.Configured &&
+            !offeredMonitors.Contains(monitor.StableId ?? monitor.DisplayName));
+        if (needsInputs < 0 && !defaultSetupPending)
+            return;
+        presentingSetup = true;
+        try
         {
-            try
+            defaultSetupPending = false;
+            if (needsInputs >= 0)
             {
-                answer = dialog.ShowDialog(this);
-                selectedIndex = dialog.SelectedMonitorIndex;
+                monitors.SelectedIndex = needsInputs;
+                offeredMonitors.Add(connected[needsInputs].StableId ?? connected[needsInputs].DisplayName);
             }
-            finally
+            else if (monitors.SelectedIndex < 0 && connected.Length > 0)
+                monitors.SelectedIndex = 0; // Select for editing only; never silently save a default.
+            if (connected.Length == 0)
+                return;
+            ShowAdvanced(needsInputs >= 0 ? 1 : 0);
+            if (!preferences.MonitorSetupCompleted)
             {
-                confirming = false;
-                UpdateControls();
-                if (closeWhenIdle)
-                    Close();
+                var updated = new Preferences
+                {
+                    DefaultMonitorId = preferences.DefaultMonitorId,
+                    SuppressSwitchConfirmation = preferences.SuppressSwitchConfirmation,
+                    MonitorSetupCompleted = true
+                };
+                WritePreferences(updated);
+                preferences = updated;
             }
         }
-        if (exiting || stale || generation != displayGeneration)
-            return;
-        CompleteMonitorSetup(options, answer, selectedIndex);
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            ReportSettingsFailure(error);
+        }
+        finally { presentingSetup = false; }
     }
 
     internal void CompleteMonitorSetup(IReadOnlyList<MonitorSetupOption> options, DialogResult answer,
@@ -1449,14 +1521,13 @@ internal sealed class MainForm : Form
         profileGrid.Rows.Clear();
         foreach (var input in profile.Inputs)
         {
-            int row = profileGrid.Rows.Add(input.Name, input.Value, input.Visible);
+            int row = profileGrid.Rows.Add(input.Name, input.Value, input.Visible, TestSummary(input), false);
             profileGrid.Rows[row].Tag = input.Id;
         }
-        profileExplanation.Text = "Edit names, VCP 0x60 values (decimal or 0x hex), and Show for this monitor.\r\n" +
-            "Use the blank row to add inputs; select a row header and press Delete to remove it.\r\n" +
-            "Save monitor inputs applies all changes. Blank values disable switching. Saving does not send commands." +
-            "\r\n" + MonitorProfiles.Summary(profile) +
-            (profile.Configured ? "" : "\r\n" + MonitorProfiles.ReviewExplanation(profile)) +
+        profileExplanation.Text = "Name and review inputs below, or query the monitor for candidates. " +
+            "Select Test checkboxes to run guided tests; tests intentionally switch the display.\r\n" +
+            "Save applies reviewed changes without switching. Blank values disable an input.\r\n" +
+            MonitorProfiles.Summary(profile) +
             (identity is null ? "\r\nNo unique monitor identity: these settings last only for this connection." : "");
         reviewInputs.Checked = profile.Configured;
         UpdateControls();
@@ -1488,7 +1559,13 @@ internal sealed class MainForm : Form
         });
         profileGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Value", HeaderText = "VCP 0x60 value" });
         profileGrid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "ShowInput", HeaderText = "Show" });
-        profileGrid.DefaultValuesNeeded += (_, e) => e.Row.Cells[2].Value = true;
+        profileGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "TestResult", HeaderText = "Test evidence", ReadOnly = true });
+        profileGrid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "TestInput", HeaderText = "Test" });
+        profileGrid.DefaultValuesNeeded += (_, e) =>
+        {
+            e.Row.Cells[2].Value = true;
+            e.Row.Cells[4].Value = false;
+        };
         profileGrid.DefaultCellStyle.ForeColor = Ink;
         profileGrid.DefaultCellStyle.BackColor = Color.White;
         profileGrid.DefaultCellStyle.SelectionBackColor = Accent;
@@ -1504,14 +1581,32 @@ internal sealed class MainForm : Form
         profileGrid.RowHeadersDefaultCellStyle.BackColor = Canvas;
         profileGrid.RowHeadersDefaultCellStyle.ForeColor = Ink;
         profileGrid.RowTemplate.Height = (int)Math.Ceiling(30 * DeviceDpi / 96d);
-        profileGrid.Columns[0].FillWeight = 50;
-        profileGrid.Columns[1].FillWeight = 30;
-        profileGrid.Columns[2].FillWeight = 20;
+        profileGrid.Columns[0].FillWeight = 32;
+        profileGrid.Columns[1].FillWeight = 23;
+        profileGrid.Columns[2].FillWeight = 10;
+        profileGrid.Columns[3].FillWeight = 25;
+        profileGrid.Columns[4].FillWeight = 10;
         panel.Controls.Add(profileGrid, 0, 1);
         var actions = MakeSettingsActions();
         var saveProfile = MakeButton("Save monitor inputs");
         saveProfile.Click += (_, _) => SaveMonitorProfile();
         AddSettingsAction(actions, saveProfile, "Save names, visibility and values for this monitor. Does not switch inputs.");
+        var query = MakeButton("Query monitor");
+        query.Click += async (_, _) => await QueryMonitorInputsAsync();
+        AddSettingsAction(actions, query, "Read capabilities and merge new candidates without replacing your existing names or values.");
+        var test = MakeButton("Test inputs...");
+        test.Click += (_, _) => TestMonitorInputs();
+        AddSettingsAction(actions, test,
+            "Check Test for 1-32 rows. Each guided step sends one command and asks what you physically observed.");
+        var resume = MakeButton("Resume saved tests...");
+        resume.Click += (_, _) => TestMonitorInputs(resume: true);
+        AddSettingsAction(actions, resume, "Recover this monitor's saved test results after reconnecting or restarting.");
+        var restore = MakeButton("Restore previous inputs");
+        restore.Click += (_, _) => RestorePreviousProfile();
+        AddSettingsAction(actions, restore, "Load the previous saved profile for review. Save again to apply it.");
+        var inputDefault = MakeButton("Use as default");
+        inputDefault.Click += (_, _) => SaveDefault();
+        AddSettingsAction(actions, inputDefault, "Remember this monitor as the default. Does not switch inputs.");
         if (legacyProfile is not null)
         {
             var import = MakeButton("Use previous settings");
@@ -1519,10 +1614,6 @@ internal sealed class MainForm : Form
             AddSettingsAction(actions, import,
                 "Import your previous configuration for this selected monitor only. Choose Save monitor inputs to keep it.");
         }
-        var preset = MakeButton("Use working Odyssey values");
-        preset.Click += (_, _) => UseLegacyProfile(usePreset: true);
-        AddSettingsAction(actions, preset,
-            "Only for the tested Odyssey setup: fill DisplayPort 0x0F, HDMI 0x05 and Micro HDMI 0x06. Save to keep them.");
         panel.Controls.Add(reviewInputs, 0, 2);
         panel.Controls.Add(actions, 0, 3);
         namesPage.Controls.Add(panel);
@@ -1540,6 +1631,158 @@ internal sealed class MainForm : Form
         SetStatus("Configuration imported for this monitor. Choose Save monitor inputs to keep it.");
     }
 
+    private string MonitorFileKey => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+        System.Text.Encoding.UTF8.GetBytes(profileIdentity?.ToUpperInvariant()
+            ?? throw new InvalidOperationException("This monitor has no unique identity."))));
+    private string TestSessionPath => Path.Combine(SettingsDirectory, "input-tests", MonitorFileKey + ".json");
+    private string ProfileRecoveryPath => Path.Combine(SettingsDirectory, "profile-recovery", MonitorFileKey + ".json");
+
+    private static string TestSummary(MonitorInput input)
+    {
+        var attempt = input.TestEvidence.LastOrDefault();
+        return attempt is null ? "Not tested" : attempt.Outcome + $" ({input.TestEvidence.Count} attempt(s))";
+    }
+
+    private MonitorProfile ReadProfileEditor()
+    {
+        if (!profileGrid.EndEdit())
+            throw new InvalidOperationException("Finish editing inputs before continuing.");
+        var edited = new MonitorProfile { Source = InputConfigurationSource.Unknown };
+        foreach (DataGridViewRow row in profileGrid.Rows)
+        {
+            if (row.IsNewRow)
+                continue;
+            string id = row.Tag as string ?? Guid.NewGuid().ToString("N");
+            row.Tag = id;
+            var input = new MonitorInput
+            {
+                Id = id,
+                Name = Convert.ToString(row.Cells[0].Value)?.Trim() ?? "",
+                Value = Convert.ToString(row.Cells[1].Value)?.Trim() ?? "",
+                Visible = row.Cells[2].Value is not bool show || show
+            };
+            var previous = activeProfile?.Inputs.FirstOrDefault(item => item.Id == id);
+            if (previous is not null && InputValue.TryParse(previous.Value, out uint oldValue) &&
+                InputValue.TryParse(input.Value, out uint newValue) && oldValue == newValue &&
+                previous.Name == input.Name)
+                input.TestEvidence = previous.TestEvidence;
+            edited.Inputs.Add(input);
+        }
+        MonitorProfiles.Validate(edited);
+        return InputTesting.Clone(edited);
+    }
+
+    private async Task QueryMonitorInputsAsync()
+    {
+        NativeMonitor? selected = SelectedMonitor;
+        if (selected is null || selected != profileMonitor || busy || confirming || exiting)
+            return;
+        try
+        {
+            var existing = ReadProfileEditor();
+            int generation = displayGeneration;
+            await RunAsync(async () =>
+            {
+                bool Current() => !exiting && !stale && displayGeneration == generation && profileMonitor == selected;
+                SetStatus("Querying this monitor without switching inputs...");
+                var result = await InputTesting.QueryAsync(selected, Current, updateCancellation.Token);
+                foreach (string line in result.Diagnostics)
+                    Append(line);
+                if (!Current())
+                    throw new InvalidOperationException("The connection changed. No discovered values were applied.");
+                if (result.Advertised is null)
+                    throw new InvalidOperationException(
+                        "The monitor did not provide usable input values after three read attempts. Your inputs are unchanged. See Diagnostics.");
+                var merged = InputTesting.MergeInquiry(existing, result.Advertised);
+                RenderMonitorProfile(merged, profileIdentity, selected);
+                SetStatus("Inquiry complete. New candidate values are ready to name, test, and review. Nothing has been saved or switched.");
+            });
+        }
+        catch (Exception error) when (error is InvalidOperationException)
+        {
+            ReportSettingsFailure(error);
+        }
+    }
+
+    private void TestMonitorInputs(bool resume = false)
+    {
+        NativeMonitor? selected = SelectedMonitor;
+        if (selected is null || selected != profileMonitor || busy || confirming || exiting)
+            return;
+        try
+        {
+            if (profileIdentity is null)
+                throw new InvalidOperationException("Testing requires an unambiguous monitor identity so results cannot be applied to another display.");
+            var editor = ReadProfileEditor();
+            string path = TestSessionPath;
+            InputTestSession session;
+            if (resume)
+            {
+                session = InputTesting.Load(path, profileIdentity);
+                InputTesting.Propose(session, false, editor); // Refuse changed candidates before offering any writes.
+            }
+            else
+            {
+                var selectedIds = profileGrid.Rows.Cast<DataGridViewRow>()
+                    .Where(row => !row.IsNewRow && row.Cells[4].Value is true)
+                    .Select(row => (string)row.Tag!).ToArray();
+                session = InputTesting.Create(profileIdentity, editor, selectedIds);
+                if (File.Exists(path))
+                    File.Copy(path, path + "." + DateTime.UtcNow.ToString("yyyyMMddHHmmss") +
+                        "." + Guid.NewGuid().ToString("N") + ".previous.json");
+            }
+            InputTesting.Save(path, session);
+            int generation = displayGeneration;
+            bool Current() => !exiting && !stale && generation == displayGeneration && profileMonitor == selected;
+            confirming = true;
+            UpdateControls();
+            try
+            {
+                using var dialog = new InputTestDialog(session, selected, Current,
+                    () => InputTesting.Save(path, session), Font, Icon, editor);
+                if (dialog.ShowDialog(advanced) == DialogResult.OK && dialog.Proposed is not null && Current())
+                {
+                    RenderMonitorProfile(dialog.Proposed, profileIdentity, selected);
+                    SetStatus("Test proposal loaded. Review names, values, and hidden failures, then Save monitor inputs. Previous settings remain unchanged.");
+                }
+                Append("Input tests ended. Evidence retained in " + path);
+            }
+            finally
+            {
+                confirming = false;
+                UpdateControls();
+                if (refreshPending)
+                    refreshTimer.Start();
+                if (closeWhenIdle)
+                    Close();
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            System.Text.Json.JsonException or InvalidOperationException)
+        {
+            ReportSettingsFailure(error);
+        }
+    }
+
+    private void RestorePreviousProfile()
+    {
+        if (busy || confirming || exiting || SelectedMonitor is null || SelectedMonitor != profileMonitor)
+            return;
+        try
+        {
+            var restored = JsonSerializer.Deserialize<MonitorProfile>(File.ReadAllText(ProfileRecoveryPath))
+                ?? throw new InvalidOperationException("The previous profile is empty.");
+            MonitorProfiles.Validate(restored);
+            restored.Source = InputConfigurationSource.Unknown;
+            RenderMonitorProfile(restored, profileIdentity, profileMonitor);
+            SetStatus("Previous inputs loaded for review. Save monitor inputs to apply them.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            ReportSettingsFailure(error);
+        }
+    }
+
     internal void SaveMonitorProfile(string? path = null)
     {
         try
@@ -1551,20 +1794,8 @@ internal sealed class MainForm : Form
                 throw new InvalidOperationException("Finish editing the input configuration before saving.");
             if (!reviewInputs.Checked)
                 throw new InvalidOperationException("Review the input names and values, then check the input-review box before saving.");
-            var edited = new MonitorProfile { Source = InputConfigurationSource.UserConfigured };
-            foreach (DataGridViewRow row in profileGrid.Rows)
-            {
-                if (row.IsNewRow)
-                    continue;
-                edited.Inputs.Add(new MonitorInput
-                {
-                    Id = row.Tag as string ?? Guid.NewGuid().ToString("N"),
-                    Name = Convert.ToString(row.Cells[0].Value)?.Trim() ?? "",
-                    Value = Convert.ToString(row.Cells[1].Value)?.Trim() ?? "",
-                    Visible = row.Cells[2].Value is not bool show || show
-                });
-            }
-            MonitorProfiles.Validate(edited);
+            var edited = ReadProfileEditor();
+            edited.Source = InputConfigurationSource.UserConfigured;
             if (profileIdentity is not null)
             {
                 if (!profileStoreAvailable)
@@ -1574,6 +1805,8 @@ internal sealed class MainForm : Form
                 {
                     [profileIdentity] = edited
                 };
+                if (profiles.TryGetValue(profileIdentity, out var previous))
+                    WriteSettings(ProfileRecoveryPath, previous);
                 WriteSettings(path ?? ProfilesPath, updated);
                 profiles = updated;
             }
