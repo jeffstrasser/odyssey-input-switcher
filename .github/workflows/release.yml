@@ -34,7 +34,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           $ErrorActionPreference = 'Stop'
-          [xml]$project = Get-Content OdysseyInputSwitcher.csproj
+          [xml]$project = Get-Content ConnectedDisplayInputSelector.csproj
           $previous = [string]$project.Project.PropertyGroup.Version
           $version = $previous
           if ($env:REF_TYPE -eq 'tag') {
@@ -83,13 +83,13 @@ jobs:
         run: .\build.ps1 -Version $env:APP_VERSION -SigningMode $env:SIGNING_MODE
       - name: Verify signing and tamper detection without installing trust
         shell: pwsh
-        run: .\tests\SigningSmoke.ps1 -Executable .\dist\win-x64\OdysseyInputSwitcher.exe
+        run: .\tests\SigningSmoke.ps1 -Executable .\dist\win-x64\ConnectedDisplayInputSelector.exe
       - uses: actions/upload-artifact@v4
         with:
           name: release-packages
           path: |
-            dist/OdysseyInputSwitcher-*.zip
-            dist/OdysseyInputSwitcher-Setup-*.exe
+            dist/ConnectedDisplayInputSelector-*.zip
+            dist/ConnectedDisplayInputSelector-Setup-*.exe
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
 
@@ -117,8 +117,8 @@ jobs:
         env:
           APP_ARCHITECTURE: ${{ matrix.architecture }}
         run: |
-          Expand-Archive -LiteralPath "dist\OdysseyInputSwitcher-$env:APP_ARCHITECTURE.zip" -DestinationPath "dist\$env:APP_ARCHITECTURE"
-          $installer = @(Get-ChildItem dist -Filter 'OdysseyInputSwitcher-Setup-*.exe')
+          Expand-Archive -LiteralPath "dist\ConnectedDisplayInputSelector-$env:APP_ARCHITECTURE.zip" -DestinationPath "dist\$env:APP_ARCHITECTURE"
+          $installer = @(Get-ChildItem dist -Filter 'ConnectedDisplayInputSelector-Setup-*.exe')
           if ($installer.Count -ne 1) { throw 'Expected one universal installer.' }
           .\tests\InstallerSmoke.ps1 -Installer $installer[0].FullName -Architecture $env:APP_ARCHITECTURE
 
@@ -159,7 +159,7 @@ jobs:
             }
           }
           if ($env:REF_TYPE -ne 'tag') {
-            $projectPath = 'OdysseyInputSwitcher.csproj'
+            $projectPath = 'ConnectedDisplayInputSelector.csproj'
             $content = Get-Content -LiteralPath $projectPath -Raw
             $old = "<Version>$env:PREVIOUS_VERSION</Version>"
             if ([regex]::Matches($content, [regex]::Escape($old)).Count -ne 1) {

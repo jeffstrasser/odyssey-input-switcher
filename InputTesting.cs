@@ -2,7 +2,7 @@ using System.ComponentModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 [JsonConverter(typeof(JsonStringEnumConverter<InputTestOutcome>))]
 internal enum InputTestOutcome { NotTested, InProgress, Inconclusive, ConfirmedWorking, ConfirmedNotWorking }

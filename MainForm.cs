@@ -4,7 +4,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal sealed class MainForm : Form
 {
@@ -89,6 +89,18 @@ internal sealed class MainForm : Form
     };
     private bool syncingSettingsMonitor, presentingSetup;
     private readonly Button developmentPreset = MakeButton("Use working Odyssey values");
+    private readonly CheckBox detailedLogging = new()
+    {
+        Text = "Log detailed monitor communications (off by default)",
+        AutoSize = true, Dock = DockStyle.Top, AccessibleName = "Detailed monitor communication logging"
+    };
+    private readonly Label loggingStatus = new()
+    {
+        AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(3, 0, 3, 0)
+    };
+    private readonly Button openLogFolder = MakeButton("Open communication log folder");
+    private readonly MonitorCommunicationLog communicationLog;
+    private Exception? reportedLogFailure;
     private readonly CheckBox reviewInputs = new()
     {
         Text = "I have reviewed these input names and values for this monitor.",
@@ -152,8 +164,11 @@ internal sealed class MainForm : Form
         string? settingsDirectory = null)
     {
         this.startInTray = startInTray;
-        SettingsDirectory = settingsDirectory ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OdysseyInputSwitcher");
+        SettingsDirectory = settingsDirectory ?? AppPaths.SettingsDirectory(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+        string logRoot = settingsDirectory ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppPaths.DirectoryName);
+        communicationLog = new MonitorCommunicationLog(Path.Combine(logRoot, "diagnostics", "monitor-communications.jsonl"));
         this.windowPositionPath = windowPositionPath ?? Path.Combine(SettingsDirectory, "window-position.json");
         updateSchedule = new UpdateCheckSchedule(clock ?? TimeProvider.System);
         createUpdater = updaterFactory ?? (() => new ReleaseUpdater());
@@ -170,7 +185,7 @@ internal sealed class MainForm : Form
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
         using var iconStream = Assembly.GetExecutingAssembly()
-            .GetManifestResourceStream("OdysseyInputSwitcher.assets.monitor.ico")
+            .GetManifestResourceStream("ConnectedDisplayInputSelector.assets.monitor.ico")
             ?? throw new InvalidOperationException("The monitor icon resource is missing.");
         using var sourceIcon = new Icon(iconStream);
         Icon = (Icon)sourceIcon.Clone();
@@ -196,6 +211,20 @@ internal sealed class MainForm : Form
         clearDefault.Click += (_, _) => SaveDefault(clear: true);
         diagnostics.Click += async (_, _) => await DiagnosticsAsync();
         confirmSwitch.CheckedChanged += (_, _) => SaveConfirmationPreference();
+        detailedLogging.CheckedChanged += (_, _) => SaveLoggingPreference();
+        openLogFolder.Click += (_, _) =>
+        {
+            try
+            {
+                using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                    Path.GetDirectoryName(communicationLog.FilePath)!) { UseShellExecute = true });
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                ReportSettingsFailure(error);
+            }
+        };
         runAtStartup.Click += (_, _) =>
         {
             try
@@ -658,20 +687,26 @@ internal sealed class MainForm : Form
         var diagnosticLayout = new TableLayoutPanel
         {
             Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 1, RowCount = 3, BackColor = Color.White, Padding = new Padding(12)
+            ColumnCount = 1, RowCount = 5, BackColor = Color.White, Padding = new Padding(12)
         };
         diagnosticLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         diagnosticLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         diagnosticLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        diagnosticLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        diagnosticLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         diagnosticLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 160));
         diagnosticSummary.Dock = DockStyle.Fill;
-        diagnosticSummary.Margin = new Padding(3, 0, 3, 12);
+        diagnosticSummary.Margin = new Padding(3, 0, 3, 6);
         diagnosticLayout.Controls.Add(diagnosticSummary, 0, 0);
+        diagnosticLayout.Controls.Add(detailedLogging, 0, 1);
+        diagnosticLayout.Controls.Add(loggingStatus, 0, 2);
         var diagnosticActions = MakeSettingsActions();
         AddSettingsAction(diagnosticActions, diagnostics,
             "Read the current input and monitor capabilities. Does not switch inputs.");
-        diagnosticLayout.Controls.Add(diagnosticActions, 0, 1);
-        diagnosticLayout.Controls.Add(log, 0, 2);
+        AddSettingsAction(diagnosticActions, openLogFolder,
+            "Open local call logs (two files, up to 2 MB each).");
+        diagnosticLayout.Controls.Add(diagnosticActions, 0, 3);
+        diagnosticLayout.Controls.Add(log, 0, 4);
         diagnosticTab.Controls.Add(diagnosticLayout);
         var developmentTab = new TabPage("Development")
         {
@@ -817,6 +852,7 @@ internal sealed class MainForm : Form
         advanced.DpiChanged += (_, _) => SizeSettingsWindow();
         settingsMonitor.TextChanged += (_, _) => SizeSettingsWindow();
         diagnosticSummary.TextChanged += (_, _) => SizeSettingsWindow();
+        loggingStatus.TextChanged += (_, _) => SizeSettingsWindow();
         advanced.PerformAutoScale();
         SizeSettingsWindow();
         PopulateSettingsMenu(settingsMenu.DropDownItems, settingsUpdate);
@@ -1005,6 +1041,16 @@ internal sealed class MainForm : Form
     {
         if (resourcesDisposed)
             return;
+        detailedLogging.Enabled = !exiting && preferencesStoreAvailable;
+        openLogFolder.Enabled = Directory.Exists(Path.GetDirectoryName(communicationLog.FilePath));
+        loggingStatus.Text = (communicationLog.Failure is not null ? "Detailed logging stopped (log unavailable)."
+            : communicationLog.Enabled ? "Detailed monitor logging is ON." : "Detailed monitor logging is off.") +
+            "\r\nLog: " + communicationLog.FilePath;
+        if (communicationLog.Failure is { } logFailure && !ReferenceEquals(reportedLogFailure, logFailure))
+        {
+            reportedLogFailure = logFailure;
+            ReportError(logFailure, ErrorContext.Logging, "Detailed logging stopped", showDialog: false);
+        }
         NativeMonitor? monitor = SelectedMonitor;
         bool selected = !busy && !confirming && !exiting && monitor is not null;
         monitors.Enabled = !busy && !stale;
@@ -1289,7 +1335,7 @@ internal sealed class MainForm : Form
         RenderMonitorProfile(new MonitorProfile(), null, null);
         allInputsHidden.Text = "Discovering monitor input settings...";
         int generation = displayGeneration;
-        inventory = await Task.Run(MonitorInventory.Enumerate);
+        inventory = await Task.Run(() => MonitorInventory.Enumerate(communicationLog));
         foreach (string message in inventory.Messages)
             Append(message);
         inventory.Messages.Clear();
@@ -1418,7 +1464,8 @@ internal sealed class MainForm : Form
                 {
                     DefaultMonitorId = preferences.DefaultMonitorId,
                     SuppressSwitchConfirmation = preferences.SuppressSwitchConfirmation,
-                    MonitorSetupCompleted = true
+                    MonitorSetupCompleted = true,
+                    DetailedMonitorLogging = preferences.DetailedMonitorLogging
                 };
                 WritePreferences(updated);
                 preferences = updated;
@@ -1443,7 +1490,8 @@ internal sealed class MainForm : Form
             {
                 DefaultMonitorId = preferences.DefaultMonitorId,
                 SuppressSwitchConfirmation = preferences.SuppressSwitchConfirmation,
-                MonitorSetupCompleted = true
+                MonitorSetupCompleted = true,
+                DetailedMonitorLogging = preferences.DetailedMonitorLogging
             };
             WritePreferences(updated);
             preferences = updated;
@@ -1889,7 +1937,8 @@ internal sealed class MainForm : Form
                     {
                         DefaultMonitorId = preferences.DefaultMonitorId,
                         SuppressSwitchConfirmation = confirmation.SuppressFuture,
-                        MonitorSetupCompleted = preferences.MonitorSetupCompleted
+                        MonitorSetupCompleted = preferences.MonitorSetupCompleted,
+                        DetailedMonitorLogging = preferences.DetailedMonitorLogging
                     };
                     WritePreferences(updated);
                     preferences = updated;
@@ -2205,6 +2254,8 @@ internal sealed class MainForm : Form
         finally
         {
             confirmSwitch.Checked = !preferences.SuppressSwitchConfirmation;
+            communicationLog.Enabled = preferences.DetailedMonitorLogging;
+            detailedLogging.Checked = preferences.DetailedMonitorLogging;
         }
     }
 
@@ -2255,7 +2306,8 @@ internal sealed class MainForm : Form
             {
                 DefaultMonitorId = identity,
                 SuppressSwitchConfirmation = preferences.SuppressSwitchConfirmation,
-                MonitorSetupCompleted = preferences.MonitorSetupCompleted
+                MonitorSetupCompleted = preferences.MonitorSetupCompleted,
+                DetailedMonitorLogging = preferences.DetailedMonitorLogging
             };
             WritePreferences(updated);
             preferences = updated;
@@ -2279,7 +2331,8 @@ internal sealed class MainForm : Form
             {
                 DefaultMonitorId = preferences.DefaultMonitorId,
                 SuppressSwitchConfirmation = !confirmSwitch.Checked,
-                MonitorSetupCompleted = preferences.MonitorSetupCompleted
+                MonitorSetupCompleted = preferences.MonitorSetupCompleted,
+                DetailedMonitorLogging = preferences.DetailedMonitorLogging
             };
             WritePreferences(updated);
             preferences = updated;
@@ -2290,6 +2343,35 @@ internal sealed class MainForm : Form
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             confirmSwitch.Checked = !preferences.SuppressSwitchConfirmation;
+            ReportSettingsFailure(error);
+        }
+    }
+
+    private void SaveLoggingPreference()
+    {
+        if (!initialized || detailedLogging.Checked == preferences.DetailedMonitorLogging)
+            return;
+        try
+        {
+            var updated = new Preferences
+            {
+                DefaultMonitorId = preferences.DefaultMonitorId,
+                SuppressSwitchConfirmation = preferences.SuppressSwitchConfirmation,
+                MonitorSetupCompleted = preferences.MonitorSetupCompleted,
+                DetailedMonitorLogging = detailedLogging.Checked
+            };
+            WritePreferences(updated);
+            preferences = updated;
+            communicationLog.Enabled = updated.DetailedMonitorLogging;
+            reportedLogFailure = null;
+            Append(updated.DetailedMonitorLogging
+                ? "Enabled detailed local monitor communication logging."
+                : "Disabled detailed monitor communication logging.");
+            UpdateControls();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            detailedLogging.Checked = preferences.DetailedMonitorLogging;
             ReportSettingsFailure(error);
         }
     }

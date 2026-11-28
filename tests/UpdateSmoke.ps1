@@ -7,7 +7,7 @@ $published = (Resolve-Path -LiteralPath $PublishedExecutable).Path
 $fixture = Join-Path $PSScriptRoot 'bin\Release\net10.0-windows\SwitcherTests.exe'
 if (!(Test-Path -LiteralPath $fixture)) { throw 'Run the Release hardware-free tests first.' }
 $id = [Guid]::NewGuid().ToString('N')
-$stage = Join-Path $env:LOCALAPPDATA "OdysseyInputSwitcher\updates\$id"
+$stage = Join-Path $env:LOCALAPPDATA "ConnectedDisplayInputSelector\updates\$id"
 $target = Join-Path (Split-Path $fixture) "update-smoke-$id.exe"
 $receipt = "$target.restarted"
 $helper = $null

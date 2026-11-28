@@ -1,4 +1,4 @@
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal sealed record MonitorSetupOption(string Name, string? Identity, MonitorProfileDiscovery Discovery,
     bool Identified = true)

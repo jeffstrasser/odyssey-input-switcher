@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
-using OdysseyInputSwitcher;
+using ConnectedDisplayInputSelector;
 
 // A harmless restart target for the published installer's end-to-end smoke test.
 if (args.Length == 3 && args[0] == "--cleanup-update")
@@ -38,9 +38,12 @@ if (args.Length == 4 && args[0] == "--verify-package")
     return;
 }
 
-if (args.SequenceEqual(["--monitor-inquiry"]))
+if (args.SequenceEqual(["--monitor-inquiry"]) ||
+    (args.Length == 3 && args[0] == "--monitor-inquiry" && args[1] == "--communication-log"))
 {
-    using var connected = MonitorInventory.Enumerate();
+    MonitorCommunicationLog? communicationLog = args.Length == 3
+        ? new MonitorCommunicationLog(Path.GetFullPath(args[2])) { Enabled = true } : null;
+    using var connected = MonitorInventory.Enumerate(communicationLog);
     foreach (string message in connected.Messages)
         Console.WriteLine(message);
     foreach (var display in connected.Monitors)
@@ -52,7 +55,17 @@ if (args.SequenceEqual(["--monitor-inquiry"]))
         {
             Console.WriteLine("Input inquiry unavailable: " + error.Message);
         }
+        if (communicationLog is not null)
+        {
+            try { Console.WriteLine($"Current input (not physical verification): 0x{display.ReadInput():X4}"); }
+            catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                Console.WriteLine("Current-input inquiry unavailable: " + error.Message);
+            }
+        }
     }
+    if (communicationLog?.Failure is { } logFailure)
+        throw new IOException("The native communication trace could not be saved.", logFailure);
     Console.WriteLine("Read-only monitor inquiry complete. No input commands sent.");
     return;
 }
@@ -93,6 +106,13 @@ void Check(bool passed, string description)
 }
 if (args.Contains("--daily-updates-only") || args.Contains("--layout-only"))
     goto UiTests;
+Check(StartupRegistration.MatchesCommand("\"C:\\Apps\\OdysseyInputSwitcher.exe\" --tray",
+    @"C:\Apps\ConnectedDisplayInputSelector.exe", legacyName: true) &&
+    !StartupRegistration.MatchesCommand("\"C:\\Other\\OdysseyInputSwitcher.exe\" --tray",
+        @"C:\Apps\ConnectedDisplayInputSelector.exe", legacyName: true) &&
+    !StartupRegistration.MatchesCommand("\"C:\\Apps\\ConnectedDisplayInputSelector.exe\"",
+        @"C:\Apps\ConnectedDisplayInputSelector.exe"),
+    "Startup migration recognizes the same-folder old command without claiming a portable copy or a different command");
 foreach (var (text, expected) in new (string, uint)[]
 {
     ("17", 17), (" 0x11 ", 17), ("0XFFFF", 65535), ("65535", 65535), ("0", 0)
@@ -326,6 +346,81 @@ try
     }
 }
 finally { Directory.Delete(testJournalDirectory, recursive: true); }
+string loggingDirectory = Path.Combine(Path.GetTempPath(), "DisplayCommunicationTest-" + Guid.NewGuid().ToString("N"));
+try
+{
+    string path = Path.Combine(loggingDirectory, "calls.jsonl");
+    var trace = new MonitorCommunicationLog(path);
+    int calls = 0;
+    uint Read() { calls++; return 15; }
+    trace.Invoke("G93SD", "monitor-a", "Read input", "VCP 0x60", Read, value => $"0x{value:X4}");
+    Check(calls == 1 && !Directory.Exists(loggingDirectory),
+        "Default-off communication logging neither creates files nor changes monitor calls");
+    trace.Enabled = true;
+    trace.Invoke("G93SD", "monitor-a", "Read input", "VCP 0x60", Read, value => $"0x{value:X4}");
+    var nativeFailure = new System.ComponentModel.Win32Exception(123, "I2C failure");
+    try
+    {
+        trace.Invoke<uint>("G93SD", "monitor-a", "Write input", "VCP 0x60 = 0x0005",
+            () => throw nativeFailure, value => value.ToString());
+        Check(false, "Preserve monitor failure");
+    }
+    catch (System.ComponentModel.Win32Exception error)
+    {
+        Check(ReferenceEquals(error, nativeFailure), "Logging retains the original monitor exception");
+    }
+    var lines = File.ReadAllLines(path);
+    using (var read = JsonDocument.Parse(lines[0]))
+    using (var failed = JsonDocument.Parse(lines[1]))
+    {
+        Check(read.RootElement.GetProperty("Reply").GetString() == "0x000F" &&
+            read.RootElement.GetProperty("MonitorIdentity").GetString() == "monitor-a" &&
+            read.RootElement.GetProperty("DurationMilliseconds").GetDouble() >= 0 &&
+            read.RootElement.GetProperty("StartedUtc").GetDateTimeOffset().Offset == TimeSpan.Zero &&
+            failed.RootElement.GetProperty("ErrorCode").GetInt32() == 123 &&
+            !failed.RootElement.GetProperty("Success").GetBoolean(),
+            "Detailed records preserve target, request/reply, UTC timing and native failure codes");
+    }
+    long originalLength = new FileInfo(path).Length;
+    trace.Enabled = false;
+    trace.Invoke("G93SD", "monitor-a", "Read input", "VCP 0x60", Read, value => value.ToString());
+    Check(calls == 3 && new FileInfo(path).Length == originalLength,
+        "Disabling detailed logging stops writes without suppressing monitor communications");
+    trace.Enabled = true;
+    trace.Invoke("G93SD", "monitor-a", "Read input", null, () =>
+    {
+        trace.Enabled = false;
+        return 15u;
+    }, value => value.ToString());
+    Check(new FileInfo(path).Length == originalLength, "Disabling during an outstanding call prevents its later log write");
+    trace.Enabled = true;
+    for (int i = 0; i < 140; i++)
+        trace.Invoke("G93SD", "monitor-a", "Read capabilities", null, () => new string('x', 20000), value => value);
+    using (var record = JsonDocument.Parse(File.ReadLines(path).Last()))
+        Check(File.Exists(trace.PreviousFilePath) && new FileInfo(path).Length <= MonitorCommunicationLog.MaximumFileBytes &&
+            new FileInfo(trace.PreviousFilePath).Length <= MonitorCommunicationLog.MaximumFileBytes &&
+            record.RootElement.GetProperty("ReplyTruncated").GetBoolean(),
+            "Communication logs rotate to two bounded files and explicitly mark truncated large replies");
+    string blocked = Path.Combine(loggingDirectory, "not-a-directory");
+    File.WriteAllText(blocked, "fixture");
+    var unavailable = new MonitorCommunicationLog(Path.Combine(blocked, "calls.jsonl")) { Enabled = true };
+    uint result = unavailable.Invoke("G93SD", "monitor-a", "Read input", null, () => 5u, value => value.ToString());
+    Check(result == 5 && unavailable.Failure is IOException && !unavailable.Enabled,
+        "Disk failure explicitly stops logging while preserving the successful monitor result");
+    string legacy = Path.Combine(loggingDirectory, "OdysseyInputSwitcher");
+    Directory.CreateDirectory(legacy);
+    File.WriteAllText(Path.Combine(legacy, "monitor-profiles.json"), "{\"saved-monitor\":{}}");
+    Check(AppPaths.SettingsDirectory(loggingDirectory) == legacy, "Renamed app retains existing monitor settings in place");
+    string currentSettingsDirectory = Path.Combine(loggingDirectory, AppPaths.DirectoryName);
+    Directory.CreateDirectory(Path.Combine(currentSettingsDirectory, "diagnostics"));
+    Check(AppPaths.SettingsDirectory(loggingDirectory) == legacy,
+        "Creating branded diagnostic logs does not redirect the next launch away from existing profiles");
+    File.WriteAllText(Path.Combine(currentSettingsDirectory, "preferences.json"), "{}");
+    Check(AppPaths.SettingsDirectory(loggingDirectory) == currentSettingsDirectory, "Existing new-brand settings take priority over legacy settings");
+    Check(!JsonSerializer.Deserialize<Preferences>("{}")!.DetailedMonitorLogging,
+        "Older preferences keep detailed communication logging off by default");
+}
+finally { if (Directory.Exists(loggingDirectory)) Directory.Delete(loggingDirectory, recursive: true); }
 var windowsTargets = new[]
 {
     new WindowsDisplayTarget(@"\\.\DISPLAY1", "interface-a", "Odyssey G93SD", 5, 0x4C2D, 0x7196),
@@ -590,8 +685,8 @@ string ReleaseJson(string tag = "v1.3.0", bool prerelease = false, bool draft = 
         tag_name = tag, draft, prerelease,
         assets = new[] { new
         {
-            name = $"OdysseyInputSwitcher-{runtime}.zip",
-            browser_download_url = url ?? $"{ReleaseUpdater.RepositoryUrl}/releases/download/{tag}/OdysseyInputSwitcher-{runtime}.zip",
+            name = $"ConnectedDisplayInputSelector-{runtime}.zip",
+            browser_download_url = url ?? $"{ReleaseUpdater.RepositoryUrl}/releases/download/{tag}/ConnectedDisplayInputSelector-{runtime}.zip",
             digest = digest ?? "sha256:" + new string('a', 64)
         } }
     });
@@ -614,7 +709,7 @@ Check(ReleaseUpdater.FormatVersion(new Version(1, 4, 1, 0)) == "1.4.1" &&
     ReleaseUpdater.FormatVersion(new Version(1, 4, 1, 2)) == "1.4.1.2",
     "Preserve legacy version components for display");
 Check(ReleaseUpdater.ParseRelease(ReleaseJson(runtime: "win-arm64"), current, Architecture.Arm64)!
-    .DownloadUrl.AbsolutePath.EndsWith("OdysseyInputSwitcher-win-arm64.zip"), "Select native ARM64 asset");
+    .DownloadUrl.AbsolutePath.EndsWith("ConnectedDisplayInputSelector-win-arm64.zip"), "Select native ARM64 asset");
 foreach (string tag in new[] { "v1.2.0", "1.2.0.0", "v1.1.0" })
     Check(ReleaseUpdater.ParseRelease(ReleaseJson(tag), current, Architecture.X64) is null,
         "Do not offer current or older release " + tag);
@@ -1060,6 +1155,37 @@ var layoutThread = new Thread(() =>
             typeof(MainForm).GetMethod("ShowAdvanced", flags)!.Invoke(direct, [1]);
             Check(settings.Visible && tabs.SelectedIndex == 1,
                 "Reopening an already-visible Settings window changes sections without a duplicate-show exception");
+        }
+        string loggingUiDirectory = Path.Combine(placementDirectory, "logging-preferences");
+        Directory.CreateDirectory(loggingUiDirectory);
+        var savedLoggingPreferences = new Preferences
+        {
+            DefaultMonitorId = "saved-monitor", SuppressSwitchConfirmation = true, MonitorSetupCompleted = true
+        };
+        string loggingPreferencesPath = Path.Combine(loggingUiDirectory, "preferences.json");
+        File.WriteAllText(loggingPreferencesPath, JsonSerializer.Serialize(savedLoggingPreferences));
+        using (var loggingForm = new MainForm(startInTray: true, settingsDirectory: loggingUiDirectory))
+        {
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            typeof(MainForm).GetField("initialized", flags)!.SetValue(loggingForm, true);
+            typeof(MainForm).GetMethod("LoadPreferences", flags)!.Invoke(loggingForm, null);
+            var toggle = (CheckBox)typeof(MainForm).GetField("detailedLogging", flags)!.GetValue(loggingForm)!;
+            var trace = (MonitorCommunicationLog)typeof(MainForm).GetField("communicationLog", flags)!.GetValue(loggingForm)!;
+            Check(!toggle.Checked && !trace.Enabled && !File.Exists(trace.FilePath),
+                "Advanced communication logging starts unchecked and inactive without a log file");
+            toggle.Checked = true;
+            typeof(MainForm).GetMethod("SaveDefault", flags)!.Invoke(loggingForm, [true]);
+            var updated = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(loggingPreferencesPath))!;
+            Check(updated.DetailedMonitorLogging && updated.SuppressSwitchConfirmation && updated.MonitorSetupCompleted &&
+                trace.Enabled, "Enabling logging persists and survives other preference changes");
+            toggle.Checked = false;
+            Check(!trace.Enabled && !JsonSerializer.Deserialize<Preferences>(
+                File.ReadAllText(loggingPreferencesPath))!.DetailedMonitorLogging,
+                "Advanced disable persists and immediately stops detailed communication logging");
+            typeof(MainForm).GetField("preferencesStoreAvailable", flags)!.SetValue(loggingForm, false);
+            toggle.Checked = true;
+            Check(!toggle.Checked && !trace.Enabled,
+                "A settings-save failure cannot silently activate logging or change the user's persisted choice");
         }
         using (var generic = new MainForm(startInTray: true, windowPositionPath: placementPath))
         {

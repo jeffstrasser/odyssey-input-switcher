@@ -8,8 +8,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>assets\monitor.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <AssemblyName>OdysseyInputSwitcher</AssemblyName>
-    <RootNamespace>OdysseyInputSwitcher</RootNamespace>
+    <AssemblyName>ConnectedDisplayInputSelector</AssemblyName>
+    <RootNamespace>ConnectedDisplayInputSelector</RootNamespace>
     <Product>Connected Display Input Selector</Product>
     <AssemblyTitle>Connected Display Input Selector</AssemblyTitle>
     <Description>Select configured inputs on connected DDC/CI displays.</Description>

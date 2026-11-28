@@ -1,4 +1,4 @@
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal sealed class InputTestDialog : Form
 {

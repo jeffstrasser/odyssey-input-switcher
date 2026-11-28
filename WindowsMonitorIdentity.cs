@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal sealed record WindowsDisplayTarget(string Display, string InterfacePath, string Name,
     uint NameFlags = 0, ushort Manufacturer = 0, ushort Product = 0);
