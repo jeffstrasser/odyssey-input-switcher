@@ -1,11 +1,11 @@
 using System.Diagnostics;
 
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal static class UpdateInstaller
 {
     private static string Root => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OdysseyInputSwitcher", "updates");
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppPaths.DirectoryName, "updates");
 
     internal static string CreateDirectory()
     {

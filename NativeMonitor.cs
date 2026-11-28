@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal sealed class PhysicalMonitorHandle : SafeHandle
 {
@@ -33,6 +33,7 @@ internal sealed class PhysicalMonitorHandle : SafeHandle
 internal sealed class NativeMonitor : IMonitorConnection
 {
     private readonly PhysicalMonitorHandle handle;
+    private readonly MonitorCommunicationLog? communicationLog;
     public string Description { get; }
     internal string DisplayName { get; }
     internal string? StableId { get; }
@@ -41,7 +42,7 @@ internal sealed class NativeMonitor : IMonitorConnection
     internal int ReleaseError => handle.ReleaseError;
 
     internal NativeMonitor(nint handle, string description, string displayName, string? stableId,
-        bool identified = true, string identityDiagnostics = "")
+        bool identified = true, string identityDiagnostics = "", MonitorCommunicationLog? communicationLog = null)
     {
         this.handle = new PhysicalMonitorHandle(handle);
         Description = description;
@@ -49,34 +50,50 @@ internal sealed class NativeMonitor : IMonitorConnection
         StableId = stableId;
         Identified = identified;
         IdentityDiagnostics = identityDiagnostics;
+        this.communicationLog = communicationLog;
     }
 
-    public uint ReadInput()
+    private T Call<T>(string operation, string? request, Func<T> call, Func<T, string> reply) =>
+        communicationLog is null ? call() :
+            communicationLog.Invoke(DisplayName, StableId, operation, request, call, reply);
+
+    public uint ReadInput() => Call("GetVCPFeatureAndVCPFeatureReply", "VCP 0x60", () =>
     {
         if (!NativeMethods.GetVCPFeatureAndVCPFeatureReply(handle, 0x60, out _, out uint current, out _))
             throw NativeMethods.Error("Read VCP 0x60");
         return current;
-    }
+    }, value => $"0x{value:X4}");
 
     public string ReadCapabilities()
     {
-        if (!NativeMethods.GetCapabilitiesStringLength(handle, out uint length))
-            throw NativeMethods.Error("Get capabilities length");
+        uint length = Call("GetCapabilitiesStringLength", null, () =>
+        {
+            if (!NativeMethods.GetCapabilitiesStringLength(handle, out uint result))
+                throw NativeMethods.Error("Get capabilities length");
+            return result;
+        }, value => value.ToString(System.Globalization.CultureInfo.InvariantCulture));
         if (length == 0 || length > 65536)
             throw new InvalidOperationException($"Invalid capabilities length: {length}.");
-        byte[] buffer = new byte[length];
-        if (!NativeMethods.CapabilitiesRequestAndCapabilitiesReply(handle, buffer, length))
-            throw NativeMethods.Error("Read capabilities");
-        int end = Array.IndexOf(buffer, (byte)0);
-        if (end < 0)
-            throw new InvalidOperationException("Capabilities reply has no terminating NUL.");
-        return Encoding.ASCII.GetString(buffer, 0, end);
+        return Call("CapabilitiesRequestAndCapabilitiesReply", $"Buffer length: {length}", () =>
+        {
+            byte[] buffer = new byte[length];
+            if (!NativeMethods.CapabilitiesRequestAndCapabilitiesReply(handle, buffer, length))
+                throw NativeMethods.Error("Read capabilities");
+            int end = Array.IndexOf(buffer, (byte)0);
+            if (end < 0)
+                throw new InvalidOperationException("Capabilities reply has no terminating NUL.");
+            return Encoding.ASCII.GetString(buffer, 0, end);
+        }, value => value);
     }
 
     public void WriteInput(uint value)
     {
-        if (!NativeMethods.SetVCPFeature(handle, 0x60, value))
-            throw NativeMethods.Error("Send VCP 0x60 (the monitor may already have disconnected)");
+        Call("SetVCPFeature", $"VCP 0x60 = 0x{value:X4}", () =>
+        {
+            if (!NativeMethods.SetVCPFeature(handle, 0x60, value))
+                throw NativeMethods.Error("Send VCP 0x60 (the monitor may already have disconnected)");
+            return true;
+        }, _ => "Windows accepted the command; physical selection is unverified.");
     }
 
     public void Dispose() => handle.Dispose();
@@ -90,10 +107,11 @@ internal sealed class MonitorInventory : IDisposable
     internal List<string> Messages { get; } = [];
     private IReadOnlyList<WindowsDisplayTarget> targets = [];
     private bool metadataComplete;
+    private MonitorCommunicationLog? communicationLog;
 
-    internal static MonitorInventory Enumerate()
+    internal static MonitorInventory Enumerate(MonitorCommunicationLog? communicationLog = null)
     {
-        var inventory = new MonitorInventory();
+        var inventory = new MonitorInventory { communicationLog = communicationLog };
         try
         {
             var metadata = WindowsMonitorIdentity.ReadActiveTargets();
@@ -177,7 +195,7 @@ internal sealed class MonitorInventory : IDisposable
                     $"{identity} / physical {index + 1}: {physical[index].Description}",
                     $"{identified.Name} / {info.Device.Replace(@"\\.\", "")}" +
                         (count > 1 ? $" / {index + 1}" : ""),
-                    identified.StableId, identified.Identified, identified.Diagnostics);
+                    identified.StableId, identified.Identified, identified.Diagnostics, communicationLog);
                 claimed[index] = true;
                 try
                 {

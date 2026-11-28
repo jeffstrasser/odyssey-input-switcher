@@ -1,11 +1,13 @@
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
-internal enum ErrorContext { Monitor, Settings, Update, Cleanup }
+internal enum ErrorContext { Monitor, Settings, Update, Cleanup, Logging }
 
 internal static class AppErrors
 {
     internal static string Describe(Exception error, ErrorContext context) => context switch
     {
+        ErrorContext.Logging =>
+            "Detailed monitor logging stopped because the log couldn't be saved. Monitor operations are unaffected. Check disk space and folder permissions, then turn logging off and on to retry.",
         ErrorContext.Settings when error is UnauthorizedAccessException =>
             "Windows wouldn't let us save your settings. Check that your account can write to the app's settings folder, then try again.",
         ErrorContext.Settings when error is System.Text.Json.JsonException =>

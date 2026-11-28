@@ -8,7 +8,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal sealed record ReleaseUpdate(Version Version, Uri DownloadUrl, string Sha256);
 
@@ -24,7 +24,7 @@ internal sealed class UpdateCheckSchedule(TimeProvider clock)
 internal sealed class ReleaseUpdater : IDisposable
 {
     internal const string RepositoryUrl = "https://github.com/jeffstrasser/odyssey-input-switcher";
-    internal const string ExecutableName = "OdysseyInputSwitcher.exe";
+    internal const string ExecutableName = "ConnectedDisplayInputSelector.exe";
     internal static Version CurrentVersion => typeof(ReleaseUpdater).Assembly.GetName().Version
         ?? throw new InvalidOperationException("The application version is missing.");
     private readonly HttpClient client;
@@ -36,7 +36,7 @@ internal sealed class ReleaseUpdater : IDisposable
     internal ReleaseUpdater(HttpClient client)
     {
         this.client = client;
-        client.DefaultRequestHeaders.UserAgent.ParseAdd($"OdysseyInputSwitcher/{CurrentVersion}");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd($"ConnectedDisplayInputSelector/{CurrentVersion}");
         client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
     }
 
@@ -70,7 +70,7 @@ internal sealed class ReleaseUpdater : IDisposable
             Architecture.Arm64 => "win-arm64",
             _ => throw new PlatformNotSupportedException("Updates support x64 and ARM64 processes only.")
         };
-        string assetName = $"OdysseyInputSwitcher-{runtime}.zip";
+        string assetName = $"ConnectedDisplayInputSelector-{runtime}.zip";
         var assets = release.GetProperty("assets").EnumerateArray()
             .Where(asset => asset.GetProperty("name").GetString() == assetName).ToArray();
         if (assets.Length != 1)

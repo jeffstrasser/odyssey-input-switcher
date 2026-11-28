@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
-using OdysseyInputSwitcher;
+using ConnectedDisplayInputSelector;
 
 // A harmless restart target for the published installer's end-to-end smoke test.
 if (args.Length == 3 && args[0] == "--cleanup-update")
@@ -38,9 +38,12 @@ if (args.Length == 4 && args[0] == "--verify-package")
     return;
 }
 
-if (args.SequenceEqual(["--monitor-inquiry"]))
+if (args.SequenceEqual(["--monitor-inquiry"]) ||
+    (args.Length == 3 && args[0] == "--monitor-inquiry" && args[1] == "--communication-log"))
 {
-    using var connected = MonitorInventory.Enumerate();
+    MonitorCommunicationLog? communicationLog = args.Length == 3
+        ? new MonitorCommunicationLog(Path.GetFullPath(args[2])) { Enabled = true } : null;
+    using var connected = MonitorInventory.Enumerate(communicationLog);
     foreach (string message in connected.Messages)
         Console.WriteLine(message);
     foreach (var display in connected.Monitors)
@@ -52,8 +55,45 @@ if (args.SequenceEqual(["--monitor-inquiry"]))
         {
             Console.WriteLine("Input inquiry unavailable: " + error.Message);
         }
+        if (communicationLog is not null)
+        {
+            try { Console.WriteLine($"Current input (not physical verification): 0x{display.ReadInput():X4}"); }
+            catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                Console.WriteLine("Current-input inquiry unavailable: " + error.Message);
+            }
+        }
     }
+    if (communicationLog?.Failure is { } logFailure)
+        throw new IOException("The native communication trace could not be saved.", logFailure);
     Console.WriteLine("Read-only monitor inquiry complete. No input commands sent.");
+    return;
+}
+
+if (args.Length == 4 && args[0] == "--live-input-test")
+{
+    if (!InputValue.TryParse(args[2], out uint command))
+        throw new InvalidOperationException("Specify one explicit input test value.");
+    using var connected = MonitorInventory.Enumerate();
+    var target = connected.Monitors.Where(display =>
+        display.StableId?.Equals(args[1], StringComparison.OrdinalIgnoreCase) == true).ToArray();
+    if (target.Length != 1)
+        throw new InvalidOperationException("The approved monitor is not uniquely connected.");
+    var profile = new MonitorProfile { Inputs = [new() { Id = "live", Name = "Candidate input", Value = $"0x{command:X4}" }] };
+    var session = InputTesting.Create(args[1], profile, ["live"]);
+    bool Current()
+    {
+        var metadata = WindowsMonitorIdentity.ReadActiveTargets();
+        return metadata.Errors.Count == 0 && metadata.Targets.Count(display =>
+            display.InterfacePath.Equals(args[1], StringComparison.OrdinalIgnoreCase)) == 1;
+    }
+    var attempt = InputTesting.RunAsync(session, 0, target[0], Current,
+        () => InputTesting.Save(args[3], session), CancellationToken.None).GetAwaiter().GetResult();
+    Console.WriteLine(target[0].DisplayName);
+    foreach (string line in attempt.Diagnostics)
+        Console.WriteLine(line);
+    Console.WriteLine($"Write attempted: {attempt.WriteAttempted}; outcome: {attempt.Outcome}.");
+    Console.WriteLine("Physical confirmation is required. Use the monitor's Source control to return to this PC.");
     return;
 }
 
@@ -66,6 +106,13 @@ void Check(bool passed, string description)
 }
 if (args.Contains("--daily-updates-only") || args.Contains("--layout-only"))
     goto UiTests;
+Check(StartupRegistration.MatchesCommand("\"C:\\Apps\\OdysseyInputSwitcher.exe\" --tray",
+    @"C:\Apps\ConnectedDisplayInputSelector.exe", legacyName: true) &&
+    !StartupRegistration.MatchesCommand("\"C:\\Other\\OdysseyInputSwitcher.exe\" --tray",
+        @"C:\Apps\ConnectedDisplayInputSelector.exe", legacyName: true) &&
+    !StartupRegistration.MatchesCommand("\"C:\\Apps\\ConnectedDisplayInputSelector.exe\"",
+        @"C:\Apps\ConnectedDisplayInputSelector.exe"),
+    "Startup migration recognizes the same-folder old command without claiming a portable copy or a different command");
 foreach (var (text, expected) in new (string, uint)[]
 {
     ("17", 17), (" 0x11 ", 17), ("0XFFFF", 65535), ("65535", 65535), ("0", 0)
@@ -99,6 +146,281 @@ foreach (string? invalid in new string?[] { null, "-1", "65536", "0xGG" })
     }
 }
 var monitor = new FakeMonitor();
+string testJournalDirectory = Path.Combine(Path.GetTempPath(), "InputTesting-" + Guid.NewGuid().ToString("N"));
+try
+{
+    Directory.CreateDirectory(testJournalDirectory);
+    string journal = Path.Combine(testJournalDirectory, "session.json");
+    var testProfile = new MonitorProfile
+    {
+        Source = InputConfigurationSource.UserConfigured,
+        Inputs = [new() { Id = "a", Name = "My HDMI", Value = "0x05" },
+            new() { Id = "b", Name = "My DP", Value = "0x0F", Visible = false }]
+    };
+    var mergedInquiry = InputTesting.MergeInquiry(testProfile, MonitorProfiles.FromCapabilities("(vcp(60(05 11)))"));
+    Check(mergedInquiry.Inputs.Count == 3 && mergedInquiry.Inputs[0].Name == "My HDMI" &&
+        !mergedInquiry.Inputs[1].Visible && !mergedInquiry.Configured && testProfile.Inputs.Count == 2,
+        "Inquiry merges numerically unique candidates without overwriting saved names, visibility, or the existing profile");
+    var session = InputTesting.Create("device-a", testProfile, ["a"]);
+    void Persist() => InputTesting.Save(journal, session);
+    Task ImmediateDelay(TimeSpan _, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        return Task.CompletedTask;
+    }
+    var workingConnection = new ScriptedInputMonitor { CurrentValue = 15 };
+    workingConnection.BeforeWrite = () =>
+    {
+        var intent = InputTesting.Load(journal, "device-a");
+        Check(intent.Candidates[0].Outcome == InputTestOutcome.Inconclusive && intent.Candidates[0].Attempts.Count == 1,
+            "The recoverable journal is on disk before any write and an interrupted intent is never counted as success");
+    };
+    var testAttempt = InputTesting.RunAsync(session, 0, workingConnection, () => true, Persist,
+        CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+    Check(workingConnection.Writes == 1 && testAttempt.WriteAccepted && testAttempt.After == 5 &&
+        testAttempt.Outcome == InputTestOutcome.Inconclusive,
+        "A successful command and matching readback remain inconclusive until physical observation");
+    InputTesting.Confirm(session.Candidates[0], true, "HDMI");
+    Persist();
+    var proposal = InputTesting.Propose(session, false);
+    Check(proposal.Inputs[0].Name == "HDMI" && !proposal.Configured &&
+        proposal.Inputs[0].TestEvidence.Single().Outcome == InputTestOutcome.ConfirmedWorking &&
+        session.Original.Inputs[0].Name == "My HDMI",
+        "A physical observation names the working candidate while preserving the pre-test profile and requiring final review");
+    var restoredSession = InputTesting.Load(journal, "DEVICE-A");
+    Check(restoredSession.Candidates[0].Outcome == InputTestOutcome.ConfirmedWorking,
+        "Confirmed results survive a restart and exact case-insensitive monitor identity matching");
+    try { InputTesting.Load(journal, "device-b"); Check(false, "Reject another monitor's evidence"); }
+    catch (InvalidOperationException) { Check(true, "Reject another monitor's evidence"); }
+    try { InputTesting.Create("device-a", testProfile, []); Check(false, "Reject empty test selection"); }
+    catch (InvalidOperationException) { Check(true, "Reject empty test selection"); }
+    try
+    {
+        InputTesting.Create("device-a", new() { Inputs =
+            [new() { Id = "a", Name = "A", Value = "5" }, new() { Id = "b", Name = "B", Value = "0x05" }] }, ["a", "b"]);
+        Check(false, "Reject duplicate command values");
+    }
+    catch (InvalidOperationException) { Check(true, "Reject duplicate command values"); }
+    var oversized = new MonitorProfile { Inputs = Enumerable.Range(0, 33).Select(value =>
+        new MonitorInput { Id = value.ToString(), Name = "Input " + value, Value = value.ToString() }).ToList() };
+    try { InputTesting.Create("device-a", oversized, oversized.Inputs.Select(input => input.Id)); Check(false, "Bound test candidates"); }
+    catch (InvalidOperationException) { Check(true, "Bound test candidates"); }
+    session = InputTesting.Create("device-a", testProfile, ["a"]);
+    workingConnection = new ScriptedInputMonitor { CurrentValue = 15, ReadFailuresRemaining = 2 };
+    testAttempt = InputTesting.RunAsync(session, 0, workingConnection, () => true, Persist,
+        CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+    Check(workingConnection.Reads == 4 && workingConnection.Writes == 1 && testAttempt.Diagnostics.Count >= 3,
+        "Transient communication failures receive bounded read retries, followed by exactly one test write");
+    session = InputTesting.Create("device-a", testProfile, ["a"]);
+    workingConnection = new ScriptedInputMonitor { ReadFailuresRemaining = 10 };
+    testAttempt = InputTesting.RunAsync(session, 0, workingConnection, () => true, Persist,
+        CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+    Check(workingConnection.Reads == 3 && workingConnection.Writes == 0 && !testAttempt.WriteAttempted,
+        "An unavailable control path prevents writes after exactly three failed preflight reads");
+    try { InputTesting.Confirm(session.Candidates[0], true, "HDMI"); Check(false, "No test cannot be confirmed"); }
+    catch (InvalidOperationException) { Check(true, "No test cannot be confirmed"); }
+    session = InputTesting.Create("device-a", testProfile, ["a"]);
+    workingConnection = new ScriptedInputMonitor { CurrentValue = 15, FailWrite = true };
+    testAttempt = InputTesting.RunAsync(session, 0, workingConnection, () => true, Persist,
+        CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+    Check(workingConnection.Writes == 1 && !testAttempt.WriteAccepted && testAttempt.Outcome == InputTestOutcome.Inconclusive,
+        "A failed write response never triggers retry, inferred failure, or automatic removal");
+    try { InputTesting.Confirm(session.Candidates[0], false, "DisplayPort"); Check(false, "Reject uncertain failure"); }
+    catch (InvalidOperationException) { Check(true, "Reject uncertain failure"); }
+    Check(InputTesting.Propose(session, true).Inputs[0].Visible,
+        "Inconclusive candidates remain available even when confirmed failures are excluded");
+    InputTesting.Confirm(session.Candidates[0], true, "HDMI");
+    Check(session.Candidates[0].Outcome == InputTestOutcome.ConfirmedWorking,
+        "A user can report an observed successful switch despite a lost write response");
+    session = InputTesting.Create("device-a", testProfile, ["a"]);
+    workingConnection = new ScriptedInputMonitor { CurrentValue = 15, IgnoreWrite = true };
+    InputTesting.RunAsync(session, 0, workingConnection, () => true, Persist,
+        CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+    InputTesting.Confirm(session.Candidates[0], false, "DisplayPort");
+    proposal = InputTesting.Propose(session, true);
+    Check(!proposal.Inputs[0].Visible && proposal.Inputs[0].Value == "0x05" &&
+        session.Original.Inputs[0].Visible && InputTesting.Propose(session, false).Inputs[0].Visible,
+        "Confirmed nonworking candidates can be hidden, never deleted, and the previous configuration stays recoverable");
+    session = InputTesting.Create("device-a", testProfile, ["a"]);
+    workingConnection = new ScriptedInputMonitor { CurrentValue = 15, LoseReadsAfterWrite = true };
+    testAttempt = InputTesting.RunAsync(session, 0, workingConnection, () => true, Persist,
+        CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+    Check(testAttempt.After is null && workingConnection.Reads == 4 && workingConnection.Writes == 1,
+        "Post-switch disconnect stops after bounded reads and leaves evidence inconclusive");
+    try { InputTesting.Confirm(session.Candidates[0], false, "DisplayPort"); Check(false, "Disconnect is not failure"); }
+    catch (InvalidOperationException) { Check(true, "Disconnect is not failure"); }
+    session = InputTesting.Create("device-a", testProfile, ["a"]);
+    workingConnection = new ScriptedInputMonitor { CurrentValue = 15 };
+    bool connectionCurrent = true;
+    workingConnection.AfterRead = () => connectionCurrent = false;
+    InputTesting.RunAsync(session, 0, workingConnection, () => connectionCurrent, Persist,
+        CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+    Check(workingConnection.Writes == 0, "A topology change during preflight cannot send a command to a stale display handle");
+    session = InputTesting.Create("device-a", testProfile, ["a"]);
+    workingConnection = new ScriptedInputMonitor { CurrentValue = 15 };
+    try
+    {
+        InputTesting.RunAsync(session, 0, workingConnection, () => true,
+            () => throw new IOException("Disk unavailable"), CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+        Check(false, "Journal failure blocks writes");
+    }
+    catch (IOException) { Check(workingConnection.Writes == 0, "Journal failure blocks writes"); }
+    session = InputTesting.Create("device-a", testProfile, ["a"]);
+    workingConnection = new ScriptedInputMonitor { CurrentValue = 15 };
+    using (var canceled = new CancellationTokenSource())
+    {
+        canceled.Cancel();
+        try
+        {
+            InputTesting.RunAsync(session, 0, workingConnection, () => true, Persist, canceled.Token,
+                ImmediateDelay).GetAwaiter().GetResult();
+            Check(false, "Canceled tests do not write");
+        }
+        catch (OperationCanceledException)
+        {
+            Check(workingConnection.Writes == 0 && InputTesting.Load(journal, "device-a").Candidates[0].Outcome ==
+                InputTestOutcome.Inconclusive, "Canceled tests do not write and save a recoverable inconclusive result");
+        }
+    }
+    var changed = InputTesting.Clone(testProfile);
+    changed.Inputs[0].Value = "6";
+    try { InputTesting.Propose(restoredSession, false, changed); Check(false, "Evidence cannot migrate to a new value"); }
+    catch (InvalidOperationException) { Check(true, "Evidence cannot migrate to a new value"); }
+    workingConnection = new ScriptedInputMonitor { Capabilities = "(vcp(60(05 06)))", CapabilityFailuresRemaining = 2 };
+    var inquiry = InputTesting.QueryAsync(workingConnection, () => true, CancellationToken.None,
+        ImmediateDelay).GetAwaiter().GetResult();
+    Check(inquiry.Advertised?.Inputs.Count == 2 && workingConnection.CapabilityReads == 3 &&
+        workingConnection.Writes == 0, "Explicit inquiry retries transient capability failures without any writes");
+    session = InputTesting.Create("device-a", testProfile, ["a"]);
+    workingConnection = new ScriptedInputMonitor { CurrentValue = 5 };
+    InputTesting.RunAsync(session, 0, workingConnection, () => true, Persist,
+        CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+    foreach (bool worked in new[] { true, false })
+    {
+        try { InputTesting.Confirm(session.Candidates[0], worked, "HDMI"); Check(false, "Already-selected input is not a transition"); }
+        catch (InvalidOperationException) { Check(true, "Already-selected input cannot create false success or failure"); }
+    }
+    workingConnection.CurrentValue = 15;
+    InputTesting.RunAsync(session, 0, workingConnection, () => true, Persist,
+        CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+    InputTesting.Confirm(session.Candidates[0], true, "HDMI");
+    Persist();
+    Check(InputTesting.Load(journal, "device-a").Candidates[0].Attempts.Count == 2 &&
+        session.Candidates[0].Outcome == InputTestOutcome.ConfirmedWorking,
+        "Repeating from another source preserves inconclusive history and validates the observed transition");
+    workingConnection.CurrentValue = 15;
+    workingConnection.IgnoreWrite = true;
+    InputTesting.RunAsync(session, 0, workingConnection, () => true, Persist,
+        CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+    Check(session.Candidates[0].Outcome == InputTestOutcome.Inconclusive &&
+        InputTesting.Propose(session, true).Inputs[0].Visible,
+        "An uncertain repeat supersedes earlier success without silently hiding the input");
+    var corruptEvidence = InputTesting.Clone(InputTesting.Propose(restoredSession, false));
+    corruptEvidence.Inputs[0].TestEvidence[0].WriteAttempted = false;
+    try { MonitorProfiles.Validate(corruptEvidence); Check(false, "Reject contradictory confirmation"); }
+    catch (InvalidOperationException) { Check(true, "Saved confirmation cannot survive missing write evidence"); }
+    corruptEvidence = InputTesting.Clone(InputTesting.Propose(restoredSession, false));
+    corruptEvidence.Inputs[0].Value = "6";
+    try { MonitorProfiles.Validate(corruptEvidence); Check(false, "Reject migrated evidence"); }
+    catch (InvalidOperationException) { Check(true, "Saved evidence is pinned to its exact input command"); }
+    File.WriteAllText(journal, "{\"Version\":1,\"MonitorIdentity\":null,\"Original\":null}");
+    try { InputTesting.Load(journal, "device-a"); Check(false, "Reject missing session identity"); }
+    catch (InvalidOperationException) { Check(true, "Corrupt resume identity reports a recoverable error"); }
+    session = InputTesting.Create("device-a", testProfile, ["a"]);
+    workingConnection = new ScriptedInputMonitor { CurrentValue = 15 };
+    int saves = 0;
+    try
+    {
+        InputTesting.RunAsync(session, 0, workingConnection, () => true, () =>
+        {
+            if (++saves > 1) throw new IOException("Disk unavailable after write");
+            Persist();
+        }, CancellationToken.None, ImmediateDelay).GetAwaiter().GetResult();
+        Check(false, "Surface post-write journal failure");
+    }
+    catch (IOException)
+    {
+        Check(workingConnection.Writes == 1 && session.Candidates[0].Outcome == InputTestOutcome.Inconclusive &&
+            InputTesting.Load(journal, "device-a").Candidates[0].Outcome == InputTestOutcome.Inconclusive,
+            "Post-write disk failure sends no retry and retains a recoverable inconclusive intent");
+    }
+}
+finally { Directory.Delete(testJournalDirectory, recursive: true); }
+string loggingDirectory = Path.Combine(Path.GetTempPath(), "DisplayCommunicationTest-" + Guid.NewGuid().ToString("N"));
+try
+{
+    string path = Path.Combine(loggingDirectory, "calls.jsonl");
+    var trace = new MonitorCommunicationLog(path);
+    int calls = 0;
+    uint Read() { calls++; return 15; }
+    trace.Invoke("G93SD", "monitor-a", "Read input", "VCP 0x60", Read, value => $"0x{value:X4}");
+    Check(calls == 1 && !Directory.Exists(loggingDirectory),
+        "Default-off communication logging neither creates files nor changes monitor calls");
+    trace.Enabled = true;
+    trace.Invoke("G93SD", "monitor-a", "Read input", "VCP 0x60", Read, value => $"0x{value:X4}");
+    var nativeFailure = new System.ComponentModel.Win32Exception(123, "I2C failure");
+    try
+    {
+        trace.Invoke<uint>("G93SD", "monitor-a", "Write input", "VCP 0x60 = 0x0005",
+            () => throw nativeFailure, value => value.ToString());
+        Check(false, "Preserve monitor failure");
+    }
+    catch (System.ComponentModel.Win32Exception error)
+    {
+        Check(ReferenceEquals(error, nativeFailure), "Logging retains the original monitor exception");
+    }
+    var lines = File.ReadAllLines(path);
+    using (var read = JsonDocument.Parse(lines[0]))
+    using (var failed = JsonDocument.Parse(lines[1]))
+    {
+        Check(read.RootElement.GetProperty("Reply").GetString() == "0x000F" &&
+            read.RootElement.GetProperty("MonitorIdentity").GetString() == "monitor-a" &&
+            read.RootElement.GetProperty("DurationMilliseconds").GetDouble() >= 0 &&
+            read.RootElement.GetProperty("StartedUtc").GetDateTimeOffset().Offset == TimeSpan.Zero &&
+            failed.RootElement.GetProperty("ErrorCode").GetInt32() == 123 &&
+            !failed.RootElement.GetProperty("Success").GetBoolean(),
+            "Detailed records preserve target, request/reply, UTC timing and native failure codes");
+    }
+    long originalLength = new FileInfo(path).Length;
+    trace.Enabled = false;
+    trace.Invoke("G93SD", "monitor-a", "Read input", "VCP 0x60", Read, value => value.ToString());
+    Check(calls == 3 && new FileInfo(path).Length == originalLength,
+        "Disabling detailed logging stops writes without suppressing monitor communications");
+    trace.Enabled = true;
+    trace.Invoke("G93SD", "monitor-a", "Read input", null, () =>
+    {
+        trace.Enabled = false;
+        return 15u;
+    }, value => value.ToString());
+    Check(new FileInfo(path).Length == originalLength, "Disabling during an outstanding call prevents its later log write");
+    trace.Enabled = true;
+    for (int i = 0; i < 140; i++)
+        trace.Invoke("G93SD", "monitor-a", "Read capabilities", null, () => new string('x', 20000), value => value);
+    using (var record = JsonDocument.Parse(File.ReadLines(path).Last()))
+        Check(File.Exists(trace.PreviousFilePath) && new FileInfo(path).Length <= MonitorCommunicationLog.MaximumFileBytes &&
+            new FileInfo(trace.PreviousFilePath).Length <= MonitorCommunicationLog.MaximumFileBytes &&
+            record.RootElement.GetProperty("ReplyTruncated").GetBoolean(),
+            "Communication logs rotate to two bounded files and explicitly mark truncated large replies");
+    string blocked = Path.Combine(loggingDirectory, "not-a-directory");
+    File.WriteAllText(blocked, "fixture");
+    var unavailable = new MonitorCommunicationLog(Path.Combine(blocked, "calls.jsonl")) { Enabled = true };
+    uint result = unavailable.Invoke("G93SD", "monitor-a", "Read input", null, () => 5u, value => value.ToString());
+    Check(result == 5 && unavailable.Failure is IOException && !unavailable.Enabled,
+        "Disk failure explicitly stops logging while preserving the successful monitor result");
+    string legacy = Path.Combine(loggingDirectory, "OdysseyInputSwitcher");
+    Directory.CreateDirectory(legacy);
+    File.WriteAllText(Path.Combine(legacy, "monitor-profiles.json"), "{\"saved-monitor\":{}}");
+    Check(AppPaths.SettingsDirectory(loggingDirectory) == legacy, "Renamed app retains existing monitor settings in place");
+    string currentSettingsDirectory = Path.Combine(loggingDirectory, AppPaths.DirectoryName);
+    Directory.CreateDirectory(Path.Combine(currentSettingsDirectory, "diagnostics"));
+    Check(AppPaths.SettingsDirectory(loggingDirectory) == legacy,
+        "Creating branded diagnostic logs does not redirect the next launch away from existing profiles");
+    File.WriteAllText(Path.Combine(currentSettingsDirectory, "preferences.json"), "{}");
+    Check(AppPaths.SettingsDirectory(loggingDirectory) == currentSettingsDirectory, "Existing new-brand settings take priority over legacy settings");
+    Check(!JsonSerializer.Deserialize<Preferences>("{}")!.DetailedMonitorLogging,
+        "Older preferences keep detailed communication logging off by default");
+}
+finally { if (Directory.Exists(loggingDirectory)) Directory.Delete(loggingDirectory, recursive: true); }
 var windowsTargets = new[]
 {
     new WindowsDisplayTarget(@"\\.\DISPLAY1", "interface-a", "Odyssey G93SD", 5, 0x4C2D, 0x7196),
@@ -363,8 +685,8 @@ string ReleaseJson(string tag = "v1.3.0", bool prerelease = false, bool draft = 
         tag_name = tag, draft, prerelease,
         assets = new[] { new
         {
-            name = $"OdysseyInputSwitcher-{runtime}.zip",
-            browser_download_url = url ?? $"{ReleaseUpdater.RepositoryUrl}/releases/download/{tag}/OdysseyInputSwitcher-{runtime}.zip",
+            name = $"ConnectedDisplayInputSelector-{runtime}.zip",
+            browser_download_url = url ?? $"{ReleaseUpdater.RepositoryUrl}/releases/download/{tag}/ConnectedDisplayInputSelector-{runtime}.zip",
             digest = digest ?? "sha256:" + new string('a', 64)
         } }
     });
@@ -387,7 +709,7 @@ Check(ReleaseUpdater.FormatVersion(new Version(1, 4, 1, 0)) == "1.4.1" &&
     ReleaseUpdater.FormatVersion(new Version(1, 4, 1, 2)) == "1.4.1.2",
     "Preserve legacy version components for display");
 Check(ReleaseUpdater.ParseRelease(ReleaseJson(runtime: "win-arm64"), current, Architecture.Arm64)!
-    .DownloadUrl.AbsolutePath.EndsWith("OdysseyInputSwitcher-win-arm64.zip"), "Select native ARM64 asset");
+    .DownloadUrl.AbsolutePath.EndsWith("ConnectedDisplayInputSelector-win-arm64.zip"), "Select native ARM64 asset");
 foreach (string tag in new[] { "v1.2.0", "1.2.0.0", "v1.1.0" })
     Check(ReleaseUpdater.ParseRelease(ReleaseJson(tag), current, Architecture.X64) is null,
         "Do not offer current or older release " + tag);
@@ -731,10 +1053,17 @@ var layoutThread = new Thread(() =>
                 "Onboarding explains an unknown model and unverified advertised values instead of offering assumed working ports");
             setup.Font = new System.Drawing.Font(setup.Font.FontFamily, 18);
             setup.Show();
-            setup.PerformLayout();
+            for (int pass = 0; pass < 5; pass++)
+                setup.PerformLayout();
             Check(setup.InputSummary.MaximumSize.Width > 0 &&
-                setup.Width <= Screen.FromControl(setup).WorkingArea.Width,
-                "Default setup wraps input descriptions and stays within the display at large fonts");
+                setup.Width <= Screen.FromControl(setup).WorkingArea.Width &&
+                setup.ClientSize.Width >= Math.Min(500 * setup.DeviceDpi / 96d,
+                    Screen.FromControl(setup).WorkingArea.Width - 80) &&
+                setup.MonitorChoice.Width > setup.ClientSize.Width / 2 &&
+                setup.SaveDefault.RectangleToScreen(setup.SaveDefault.ClientRectangle).Bottom <=
+                    Screen.FromControl(setup).WorkingArea.Bottom &&
+                setup.ConfigureInputs.Width >= setup.ConfigureInputs.GetPreferredSize(System.Drawing.Size.Empty).Width,
+                "Default setup retains a normal rectangular width and reachable controls through repeated initial layout at large fonts");
             setup.Close();
         }
         string setupDirectory = Path.Combine(placementDirectory, "remembered-setup");
@@ -782,6 +1111,81 @@ var layoutThread = new Thread(() =>
                 "Test validation", showDialog: false);
             Check(log.Text.Contains("Invalid input row") && !rememberedForm.Visible,
                 "Friendly validation errors preserve technical diagnostics without opening a hidden window");
+        }
+        string directSetupDirectory = Path.Combine(placementDirectory, "direct-setup");
+        using (var direct = new MainForm(startInTray: true, settingsDirectory: directSetupDirectory))
+        {
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            typeof(MainForm).GetField("initializationQueued", flags)!.SetValue(direct, true);
+            var directInventory = new MonitorInventory();
+            var detected = new NativeMonitor(0, "New display", "New display", "direct-monitor");
+            directInventory.Monitors.Add(detected);
+            typeof(MainForm).GetField("inventory", flags)!.SetValue(direct, directInventory);
+            var discoveryCache = (Dictionary<NativeMonitor, MonitorProfileDiscovery>)
+                typeof(MainForm).GetField("connectionProfiles", flags)!.GetValue(direct)!;
+            discoveryCache[detected] = new(MonitorProfiles.FromCapabilities("(vcp(60(05 06)))"), false, null);
+            typeof(MainForm).GetField("stale", flags)!.SetValue(direct, false);
+            var list = (ComboBox)typeof(MainForm).GetField("monitors", flags)!.GetValue(direct)!;
+            list.Items.Add(detected);
+            typeof(MainForm).GetMethod("PresentMonitorSetup", flags)!.Invoke(direct, null);
+            var settings = (Form)typeof(MainForm).GetField("advanced", flags)!.GetValue(direct)!;
+            Check(!settings.Visible && !direct.Visible, "New-monitor setup never opens windows during tray-only startup");
+            typeof(MainForm).GetMethod("ShowMainWindow", flags)!.Invoke(direct, null);
+            var tabs = settings.Controls.OfType<TabControl>().Single();
+            Check(settings.Visible && tabs.SelectedIndex == 1 && list.SelectedItem == detected &&
+                settings.Controls.OfType<ComboBox>().Single().SelectedItem == detected,
+                "Opening the app takes first-time monitor setup directly to its selected Inputs screen without intermediary directions");
+            var offered = (HashSet<string>)typeof(MainForm).GetField("offeredMonitors", flags)!.GetValue(direct)!;
+            settings.Hide();
+            typeof(MainForm).GetMethod("PresentMonitorSetup", flags)!.Invoke(direct, null);
+            Check(!settings.Visible && offered.Contains("direct-monitor"),
+                "An unfinished setup is not repeatedly reopened on every refresh within the same session");
+            var development = tabs.TabPages[2].Controls.OfType<TabControl>().Single().TabPages[1];
+            Check(development.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<Label>()
+                    .Any(label => label.Text == "For development purposes only") &&
+                tabs.TabPages[1].Controls.OfType<TableLayoutPanel>().Single()
+                    .Controls.OfType<TableLayoutPanel>().SelectMany(panel => panel.Controls.OfType<Button>())
+                    .All(button => button.Text != "Use working Odyssey values"),
+                "The Odyssey preset is absent from ordinary Inputs and clearly labeled for development in Advanced");
+            var advancedSections = tabs.TabPages[2].Controls.OfType<TabControl>().Single();
+            advancedSections.SelectedIndex = 1;
+            typeof(MainForm).GetMethod("ShowAdvanced", flags)!.Invoke(direct, [2]);
+            Check(tabs.SelectedIndex == 2 && advancedSections.SelectedIndex == 0,
+                "Error details and the Advanced menu open Diagnostics even after visiting Development");
+            typeof(MainForm).GetMethod("ShowAdvanced", flags)!.Invoke(direct, [1]);
+            Check(settings.Visible && tabs.SelectedIndex == 1,
+                "Reopening an already-visible Settings window changes sections without a duplicate-show exception");
+        }
+        string loggingUiDirectory = Path.Combine(placementDirectory, "logging-preferences");
+        Directory.CreateDirectory(loggingUiDirectory);
+        var savedLoggingPreferences = new Preferences
+        {
+            DefaultMonitorId = "saved-monitor", SuppressSwitchConfirmation = true, MonitorSetupCompleted = true
+        };
+        string loggingPreferencesPath = Path.Combine(loggingUiDirectory, "preferences.json");
+        File.WriteAllText(loggingPreferencesPath, JsonSerializer.Serialize(savedLoggingPreferences));
+        using (var loggingForm = new MainForm(startInTray: true, settingsDirectory: loggingUiDirectory))
+        {
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            typeof(MainForm).GetField("initialized", flags)!.SetValue(loggingForm, true);
+            typeof(MainForm).GetMethod("LoadPreferences", flags)!.Invoke(loggingForm, null);
+            var toggle = (CheckBox)typeof(MainForm).GetField("detailedLogging", flags)!.GetValue(loggingForm)!;
+            var trace = (MonitorCommunicationLog)typeof(MainForm).GetField("communicationLog", flags)!.GetValue(loggingForm)!;
+            Check(!toggle.Checked && !trace.Enabled && !File.Exists(trace.FilePath),
+                "Advanced communication logging starts unchecked and inactive without a log file");
+            toggle.Checked = true;
+            typeof(MainForm).GetMethod("SaveDefault", flags)!.Invoke(loggingForm, [true]);
+            var updated = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(loggingPreferencesPath))!;
+            Check(updated.DetailedMonitorLogging && updated.SuppressSwitchConfirmation && updated.MonitorSetupCompleted &&
+                trace.Enabled, "Enabling logging persists and survives other preference changes");
+            toggle.Checked = false;
+            Check(!trace.Enabled && !JsonSerializer.Deserialize<Preferences>(
+                File.ReadAllText(loggingPreferencesPath))!.DetailedMonitorLogging,
+                "Advanced disable persists and immediately stops detailed communication logging");
+            typeof(MainForm).GetField("preferencesStoreAvailable", flags)!.SetValue(loggingForm, false);
+            toggle.Checked = true;
+            Check(!toggle.Checked && !trace.Enabled,
+                "A settings-save failure cannot silently activate logging or change the user's persisted choice");
         }
         using (var generic = new MainForm(startInTray: true, windowPositionPath: placementPath))
         {
@@ -863,6 +1267,44 @@ var layoutThread = new Thread(() =>
                     Convert.ToString(grid.Rows[1].Cells[1].Value) == "0x05",
                     "Explicit Odyssey preset import retains known values but still requires review and Save before activation");
                 var reviewWindow = (Form)typeof(MainForm).GetField("advanced", flags)!.GetValue(generic)!;
+                var testProfileForUi = MonitorProfiles.Load(path)["generic-test"];
+                var uiSession = InputTesting.Create("generic-test", testProfileForUi,
+                    [testProfileForUi.Inputs[0].Id]);
+                using (var testDialog = new InputTestDialog(uiSession, genericMonitor, () => false,
+                    () => { }, generic.Font, null))
+                {
+                    testDialog.Show();
+                    testDialog.PerformLayout();
+                    var testActions = testDialog.Controls.OfType<TableLayoutPanel>().Single()
+                        .Controls.OfType<FlowLayoutPanel>().SelectMany(panel => panel.Controls.OfType<Button>()).ToArray();
+                    Check(testDialog.ClientSize.Width >= Math.Min(600 * testDialog.DeviceDpi / 96d,
+                        Screen.FromControl(testDialog).WorkingArea.Width - 80) &&
+                        !testActions.Single(button => button.Text == "Test selected input").Enabled &&
+                        !testActions.Single(button => button.Text == "I saw this physical input").Enabled,
+                        "Test UI uses normal dimensions and blocks disconnected or unapproved hardware commands and unearned success");
+                    testDialog.Close();
+                }
+                foreach (float size in new[] { 9f, 18f, 24f })
+                {
+                    using var testFont = new System.Drawing.Font(generic.Font.FontFamily, size);
+                    using var connectedDialog = new InputTestDialog(uiSession, genericMonitor, () => true,
+                        () => { }, testFont, null);
+                    connectedDialog.Show();
+                    var messageLoop = Stopwatch.StartNew();
+                    while (messageLoop.ElapsedMilliseconds < 650)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(10);
+                    }
+                    var dialogArea = Screen.FromControl(connectedDialog).WorkingArea;
+                    var actions = connectedDialog.Controls.OfType<TableLayoutPanel>().Single()
+                        .Controls.OfType<FlowLayoutPanel>().SelectMany(panel => panel.Controls.OfType<Button>()).ToArray();
+                    Check(connectedDialog.Width <= dialogArea.Width && connectedDialog.Height <= dialogArea.Height &&
+                        !actions.Single(button => button.Text == "Test selected input").Enabled &&
+                        actions.Single(button => button.Text == "Stop / close").Enabled,
+                        "Connected test dialog remains responsive and screen-bounded through timer/layout cycles at " + size + "pt");
+                    connectedDialog.Close();
+                }
                 var reviewTabs = reviewWindow.Controls.OfType<TabControl>().Single();
                 using (var reviewFont = new System.Drawing.Font(reviewWindow.Font.FontFamily, 18))
                 {
@@ -1032,8 +1474,8 @@ var layoutThread = new Thread(() =>
             "General groups startup, confirmation, and both default-monitor actions");
         var technicalTabs = settingsTabs.TabPages[2].Controls.OfType<TabControl>().Single();
         Check(technicalTabs.TabPages.Cast<TabPage>().Select(tab => tab.Text)
-            .SequenceEqual(["Diagnostics"]),
-            "Advanced contains Diagnostics only, without the redundant Input values page");
+            .SequenceEqual(["Diagnostics", "Development"]),
+            "Advanced keeps diagnostics and isolates the development-only preset without a redundant Input values page");
         IEnumerable<Control> Descendants(Control parent) =>
             parent.Controls.Cast<Control>().SelectMany(child => new[] { child }.Concat(Descendants(child)));
         var help = (ToolTip)typeof(MainForm).GetField("buttonHelp",
@@ -1297,6 +1739,8 @@ var layoutThread = new Thread(() =>
                             page.AutoScroll && page.VerticalScroll.Visible),
                         $"{page.Text} preferences, descriptions, and actions fit without scrolling at {size}pt " +
                         $"(page={page.ClientSize}, panel={panel.Bounds}, scroll={page.VerticalScroll.Visible}, " +
+                        $"settings={advanced.ClientSize}, tabs={settingsTabs.Bounds}, selector={advanced.Controls.OfType<ComboBox>().Single().Bounds}, " +
+                        $"area={Screen.FromControl(advanced).WorkingArea}, window={advanced.Size}, measured={typeof(MainForm).GetMethod("SettingsContentHeight", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, [settingsTabs, true])}, " +
                         $"controls={string.Join("; ", panel.Controls.Cast<Control>().Select(control => $"{control.Text}: {control.Bounds}, preferred={control.GetPreferredSize(new System.Drawing.Size(control.Width, 0))}"))}, " +
                         $"buttons={string.Join("; ", panel.Controls.OfType<TableLayoutPanel>().SelectMany(actions => actions.Controls.Cast<Control>()).Select(control => $"{control.Text}: {control.Bounds}, parent={control.Parent!.ClientSize}"))})");
                 }
@@ -1466,6 +1910,42 @@ internal sealed class FakeMonitor : IMonitorConnection
         if (Fail)
             throw new InvalidOperationException("Simulated disconnected control path.");
         LastValue = value;
+    }
+
+    public void Dispose() { }
+}
+
+internal sealed class ScriptedInputMonitor : IMonitorConnection
+{
+    public string Description => "Scripted monitor";
+    internal uint CurrentValue;
+    internal int Reads, Writes, ReadFailuresRemaining, CapabilityReads, CapabilityFailuresRemaining;
+    internal bool FailWrite, IgnoreWrite, LoseReadsAfterWrite;
+    internal string Capabilities = "(vcp(60(05 06 0F)))";
+    internal Action? BeforeWrite, AfterRead;
+    public uint ReadInput()
+    {
+        Reads++;
+        if (ReadFailuresRemaining-- > 0 || LoseReadsAfterWrite && Writes > 0)
+            throw new System.ComponentModel.Win32Exception(31, "Simulated read failure");
+        AfterRead?.Invoke();
+        return CurrentValue;
+    }
+    public string ReadCapabilities()
+    {
+        CapabilityReads++;
+        if (CapabilityFailuresRemaining-- > 0)
+            throw new System.ComponentModel.Win32Exception(31, "Simulated capability failure");
+        return Capabilities;
+    }
+    public void WriteInput(uint value)
+    {
+        BeforeWrite?.Invoke();
+        Writes++;
+        if (FailWrite)
+            throw new System.ComponentModel.Win32Exception(31, "Simulated lost write response");
+        if (!IgnoreWrite)
+            CurrentValue = value;
     }
     public void Dispose() { }
 }

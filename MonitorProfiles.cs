@@ -4,7 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal sealed class MonitorInput
 {
@@ -12,6 +12,7 @@ internal sealed class MonitorInput
     public string Name { get; set; } = "";
     public string Value { get; set; } = "";
     public bool Visible { get; set; } = true;
+    public List<InputTestAttempt> TestEvidence { get; set; } = [];
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<InputConfigurationSource>))]
@@ -136,6 +137,13 @@ internal static class MonitorProfiles
                     $"Input names need 1-{InputDisplayNames.MaximumLength} characters without control characters.");
             if (input.Value is null || (input.Value.Trim().Length != 0 && !InputValue.TryParse(input.Value, out _)))
                 throw new InvalidOperationException($"{input.Name} needs a value from 0 to 65535, decimal or 0x hex.");
+            if (input.TestEvidence is null || (input.TestEvidence.Count > 0 && !InputValue.TryParse(input.Value, out _)))
+                throw new InvalidOperationException("Saved input test evidence is invalid.");
+            foreach (var attempt in input.TestEvidence)
+            {
+                InputValue.TryParse(input.Value, out uint value);
+                InputTesting.ValidateEvidence(attempt, value);
+            }
         }
     }
 

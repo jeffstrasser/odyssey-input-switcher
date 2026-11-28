@@ -1,4 +1,4 @@
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal sealed record MonitorSetupOption(string Name, string? Identity, MonitorProfileDiscovery Discovery,
     bool Identified = true)
@@ -31,8 +31,8 @@ internal sealed class MonitorSetupDialog : Form
         SaveDefault.AccessibleName = "Save selected monitor as default";
         ConfigureInputs.AccessibleName = "Configure selected monitor inputs";
         AutoScaleMode = AutoScaleMode.Dpi;
-        AutoSize = true;
-        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        AutoSize = false;
+        ClientSize = new Size(520, 300);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = MinimizeBox = ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
@@ -78,15 +78,19 @@ internal sealed class MonitorSetupDialog : Form
                     "You can still configure it for this connection."
                 : "");
         };
-        Layout += (_, _) =>
+        bool sizing = false;
+        void ResizeDialog()
         {
-            var area = Screen.FromControl(this).WorkingArea;
-            int width = Math.Min((int)Math.Ceiling(520 * DeviceDpi / 96d), area.Width - 40);
-            content.Width = Math.Max(200, width);
-            foreach (var label in content.Controls.OfType<Label>())
-                label.MaximumSize = new Size(Math.Max(1, content.Width - content.Padding.Horizontal - 8), 0);
-            MaximumSize = new Size(area.Width, area.Height);
-            AutoScroll = PreferredSize.Height > area.Height;
-        };
+            if (sizing)
+                return;
+            sizing = true;
+            try { DialogLayout.Apply(this, content, 520); }
+            finally { sizing = false; }
+        }
+        Layout += (_, _) => ResizeDialog();
+        Shown += (_, _) => ResizeDialog();
+        FontChanged += (_, _) => ResizeDialog();
+        DpiChanged += (_, _) => ResizeDialog();
+        ResizeDialog();
     }
 }
