@@ -12,6 +12,9 @@
     <Compile Include="..\MonitorCommunicationLog.cs" Link="MonitorCommunicationLog.cs" />
     <Compile Include="..\InputValue.cs" Link="InputValue.cs" />
     <Compile Include="..\MonitorProfiles.cs" Link="MonitorProfiles.cs" />
+    <Compile Include="..\WebUiBridge.cs" Link="WebUiBridge.cs" />
+    <Compile Include="..\WebInputTestController.cs" Link="WebInputTestController.cs" />
+    <Compile Include="..\WebUiHost.cs" Link="WebUiHost.cs" />
     <Compile Include="..\InputTesting.cs" Link="InputTesting.cs" />
     <Compile Include="..\InputTestDialog.cs" Link="InputTestDialog.cs" />
     <Compile Include="..\DialogLayout.cs" Link="DialogLayout.cs" />
@@ -26,5 +29,16 @@
     <Compile Include="..\MainForm.cs" Link="MainForm.cs" />
     <Compile Include="..\StartupRegistration.cs" Link="StartupRegistration.cs" />
     <EmbeddedResource Include="..\assets\monitor.ico" LogicalName="ConnectedDisplayInputSelector.assets.monitor.ico" />
+    <EmbeddedResource Include="..\web\index.html" LogicalName="ConnectedDisplayInputSelector.web.index.html" />
+    <EmbeddedResource Include="..\web\app.css" LogicalName="ConnectedDisplayInputSelector.web.app.css" />
+    <EmbeddedResource Include="..\web\app.js" LogicalName="ConnectedDisplayInputSelector.web.app.js" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3537.50" />
+  </ItemGroup>
+  <Target Name="RemoveUnusedWebView2WpfReference" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="$(NugetRoot)\lib_manual\net5.0-windows10.0.17763.0\Microsoft.Web.WebView2.Wpf.dll" />
+    </ItemGroup>
+  </Target>
 </Project>

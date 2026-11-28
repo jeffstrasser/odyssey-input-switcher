@@ -19,5 +19,14 @@
   <ItemGroup>
     <Compile Remove="tests\**;tools\**" />
     <EmbeddedResource Include="assets\monitor.ico" />
+    <EmbeddedResource Include="web\index.html;web\app.css;web\app.js" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3537.50" />
+  </ItemGroup>
+  <Target Name="RemoveUnusedWebView2WpfReference" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="$(NugetRoot)\lib_manual\net5.0-windows10.0.17763.0\Microsoft.Web.WebView2.Wpf.dll" />
+    </ItemGroup>
+  </Target>
 </Project>

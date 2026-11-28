@@ -5,6 +5,313 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using ConnectedDisplayInputSelector;
 
+if (args.Contains("--web-tray-smoke"))
+{
+    Exception? failure = null;
+    string dataDirectory = Path.Combine(Path.GetTempPath(), "connected-display-web-tray-" + Guid.NewGuid().ToString("N"));
+    var thread = new Thread(() =>
+    {
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        using var form = new MainForm(startInTray: true, settingsDirectory: dataDirectory, useWebUi: true);
+        using var timer = new System.Windows.Forms.Timer { Interval = 100 };
+        typeof(MainForm).GetField("initializationQueued", flags)!.SetValue(form, true);
+        timer.Tick += async (_, _) =>
+        {
+            timer.Stop();
+            try
+            {
+                if (form.Visible)
+                    throw new InvalidOperationException("Tray startup showed the main window.");
+                using var monitor = new NativeMonitor(0, "Test monitor", "Test monitor", "test");
+                var confirmation = (Task<(DialogResult Result, bool SuppressFuture)>)typeof(MainForm)
+                    .GetMethod("ConfirmInputSwitchAsync", flags)!.Invoke(form, [monitor, 0, 5u])!;
+                for (int attempt = 0; attempt < 200 &&
+                    !(bool)typeof(MainForm).GetField("webUiReady", flags)!.GetValue(form)!; attempt++)
+                    await Task.Delay(50);
+                if (!form.Visible || !(bool)typeof(MainForm).GetField("webUiReady", flags)!.GetValue(form)!)
+                    throw new InvalidOperationException("Tray confirmation did not initialize the existing main window.");
+                var host = (WebUiHost)typeof(MainForm).GetField("webUi", flags)!.GetValue(form)!;
+                var view = host.Controls.OfType<Microsoft.Web.WebView2.WinForms.WebView2>().Single();
+                for (int attempt = 0; attempt < 100; attempt++)
+                {
+                    if (await view.CoreWebView2.ExecuteScriptAsync("document.getElementById('switch-dialog').open") == "true")
+                    {
+                        await view.CoreWebView2.ExecuteScriptAsync("document.getElementById('cancel-switch').click()");
+                        break;
+                    }
+                    if (attempt == 99)
+                        throw new TimeoutException("Tray switch confirmation did not appear.");
+                    await Task.Delay(50);
+                }
+                if ((await confirmation.WaitAsync(TimeSpan.FromSeconds(5))).Result != DialogResult.Cancel)
+                    throw new InvalidOperationException("The tray switch confirmation was not canceled.");
+            }
+            catch (Exception error) { failure = error; }
+            finally { Application.ExitThread(); }
+        };
+        form.Show();
+        timer.Start();
+        Application.Run();
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    thread.Join();
+    for (int attempt = 0; Directory.Exists(dataDirectory); attempt++)
+    {
+        try { Directory.Delete(dataDirectory, recursive: true); }
+        catch (IOException) when (attempt < 39) { Thread.Sleep(250); }
+    }
+    if (failure is not null)
+        throw new InvalidOperationException("WebView2 tray startup smoke test failed.", failure);
+    Console.WriteLine("PASS: Tray-only startup opens the main window for an in-window confirmation.");
+    return;
+}
+
+if (args.Contains("--web-main-smoke"))
+{
+    Exception? failure = null;
+    bool ready = false;
+    string dataDirectory = Path.Combine(Path.GetTempPath(), "connected-display-web-main-" + Guid.NewGuid().ToString("N"));
+    var thread = new Thread(() =>
+    {
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        using var form = new MainForm(settingsDirectory: dataDirectory, useWebUi: true);
+        using var timer = new System.Windows.Forms.Timer { Interval = 100 };
+        typeof(MainForm).GetField("initializationQueued", flags)!.SetValue(form, true);
+        int ticks = 0;
+        bool started = false;
+        timer.Tick += async (_, _) =>
+        {
+            if ((bool)typeof(MainForm).GetField("webUiReady", flags)!.GetValue(form)!)
+            {
+                timer.Stop();
+                try
+                {
+                    var host = (WebUiHost)typeof(MainForm).GetField("webUi", flags)!.GetValue(form)!;
+                    ready = host.Visible && !form.MainMenuStrip!.Visible &&
+                        !form.Controls.OfType<TableLayoutPanel>().Single().Visible;
+                    typeof(MainForm).GetMethod("HandleWebCommand", flags)!.Invoke(form,
+                        [new WebUiCommand(WebUiCommandKind.SwitchInput, Index: 0,
+                            Generation: (int)typeof(MainForm).GetField("webStateGeneration", flags)!.GetValue(form)!)]);
+                    var view = host.Controls.OfType<Microsoft.Web.WebView2.WinForms.WebView2>().Single();
+                    async Task WaitForDialog(string id)
+                    {
+                        for (int attempt = 0; attempt < 100; attempt++)
+                        {
+                            if (await view.CoreWebView2.ExecuteScriptAsync($"document.getElementById('{id}').open") == "true")
+                            {
+                                if (Application.OpenForms.Cast<Form>().Count(open => open.Visible && open.TopLevel) != 1)
+                                    throw new InvalidOperationException("An additional application window appeared.");
+                                string fits = await view.CoreWebView2.ExecuteScriptAsync(
+                                    $"(() => {{ const r = document.getElementById('{id}').getBoundingClientRect(); " +
+                                    "return r.width <= innerWidth && r.height <= innerHeight; })()");
+                                if (fits != "true")
+                                    throw new InvalidOperationException("An in-window dialog exceeds the viewport: " + id);
+                                return;
+                            }
+                            await Task.Delay(50);
+                        }
+                        throw new TimeoutException("The in-window dialog did not appear: " + id);
+                    }
+                    async Task CancelDialog(string id, string button)
+                    {
+                        await WaitForDialog(id);
+                        await view.CoreWebView2.ExecuteScriptAsync($"document.getElementById('{button}').click()");
+                    }
+                    using var monitor = new NativeMonitor(0, "Test monitor", "Test monitor", "test");
+                    form.Hide();
+                    var switchTask = (Task<(DialogResult Result, bool SuppressFuture)>)typeof(MainForm)
+                        .GetMethod("ConfirmInputSwitchAsync", flags)!.Invoke(form, [monitor, 0, 5u])!;
+                    if (!form.Visible)
+                        throw new InvalidOperationException("Tray confirmation did not show the existing main window.");
+                    await CancelDialog("switch-dialog", "cancel-switch");
+                    if ((await switchTask.WaitAsync(TimeSpan.FromSeconds(5))).Result != DialogResult.Cancel)
+                        throw new InvalidOperationException("Canceling the in-window switch confirmation failed.");
+                    switchTask = (Task<(DialogResult Result, bool SuppressFuture)>)typeof(MainForm)
+                        .GetMethod("ConfirmInputSwitchAsync", flags)!.Invoke(form, [monitor, 0, 5u])!;
+                    form.Hide();
+                    if ((await switchTask.WaitAsync(TimeSpan.FromSeconds(5))).Result != DialogResult.Cancel)
+                        throw new InvalidOperationException("Hiding the main window did not cancel the pending switch.");
+                    form.Show();
+                    var update = new ReleaseUpdate(new Version(99, 0), new Uri("https://example.invalid/update"), "");
+                    var updateTask = (Task<bool>)typeof(MainForm).GetMethod("ConfirmUpdateAsync", flags)!
+                        .Invoke(form, [update])!;
+                    await CancelDialog("update-dialog", "cancel-update");
+                    if (await updateTask.WaitAsync(TimeSpan.FromSeconds(5)))
+                        throw new InvalidOperationException("Canceling the in-window update confirmation failed.");
+                    updateTask = (Task<bool>)typeof(MainForm).GetMethod("ConfirmUpdateAsync", flags)!
+                        .Invoke(form, [update])!;
+                    typeof(MainForm).GetMethod("HandleWebCommand", flags)!.Invoke(form,
+                        [new WebUiCommand(WebUiCommandKind.ConfirmUpdate, RequestId: int.MaxValue, Accepted: true)]);
+                    if (updateTask.IsCompleted)
+                        throw new InvalidOperationException("A stale update response accepted an active request.");
+                    await CancelDialog("update-dialog", "confirm-update");
+                    if (!await updateTask.WaitAsync(TimeSpan.FromSeconds(5)))
+                        throw new InvalidOperationException("Accepting the in-window update confirmation failed.");
+                    var testProfile = new MonitorProfile { Inputs =
+                        [new MonitorInput { Id = "fake", Name = "HDMI", Value = "5" }] };
+                    var session = InputTesting.Create("fake-monitor", testProfile, ["fake"]);
+                    var testController = new WebInputTestController(session, new FakeMonitor(), () => true,
+                        () => { }, testProfile, () => { });
+                    typeof(MainForm).GetField("webInputTests", flags)!.SetValue(form, testController);
+                    typeof(MainForm).GetField("webInputTestId", flags)!.SetValue(form, 1);
+                    typeof(MainForm).GetField("confirming", flags)!.SetValue(form, true);
+                    typeof(MainForm).GetMethod("PublishWebState", flags)!.Invoke(form, null);
+                    await CancelDialog("test-dialog", "test-stop");
+                    for (int attempt = 0; attempt < 100 &&
+                        typeof(MainForm).GetField("webInputTests", flags)!.GetValue(form) is not null; attempt++)
+                        await Task.Delay(50);
+                    if (typeof(MainForm).GetField("webInputTests", flags)!.GetValue(form) is not null)
+                        throw new InvalidOperationException("The guided test did not stop inside the main window.");
+                    session = InputTesting.Create("fake-monitor", testProfile, ["fake"]);
+                    var fakeMonitor = new FakeMonitor { LastValue = 15 };
+                    testController = new WebInputTestController(session, fakeMonitor, () => true,
+                        () => { }, testProfile,
+                        () => typeof(MainForm).GetMethod("PublishWebState", flags)!.Invoke(form, null),
+                        (_, token) => { token.ThrowIfCancellationRequested(); return Task.CompletedTask; });
+                    typeof(MainForm).GetField("webInputTests", flags)!.SetValue(form, testController);
+                    typeof(MainForm).GetField("webInputTestId", flags)!.SetValue(form, 2);
+                    typeof(MainForm).GetField("confirming", flags)!.SetValue(form, true);
+                    typeof(MainForm).GetMethod("PublishWebState", flags)!.Invoke(form, null);
+                    await WaitForDialog("test-dialog");
+                    int staleGeneration = (int)typeof(MainForm).GetField("webStateGeneration", flags)!.GetValue(form)! - 1;
+                    typeof(MainForm).GetMethod("HandleWebCommand", flags)!.Invoke(form,
+                        [new WebUiCommand(WebUiCommandKind.SendInputTest, Index: 0, Generation: staleGeneration,
+                            Checked: true, RequestId: 2)]);
+                    if (fakeMonitor.Writes != 0 || testController.Running)
+                        throw new InvalidOperationException("A stale test request reached the monitor.");
+                    for (int attempt = 0; attempt < 100; attempt++)
+                    {
+                        string pageGeneration = await view.CoreWebView2.ExecuteScriptAsync("generation");
+                        string currentGeneration = ((int)typeof(MainForm).GetField("webStateGeneration", flags)!.GetValue(form)!)
+                            .ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        if (pageGeneration == currentGeneration)
+                            break;
+                        if (attempt == 99)
+                            throw new TimeoutException("The guided test did not receive its latest state.");
+                        await Task.Delay(50);
+                    }
+                    await view.CoreWebView2.ExecuteScriptAsync(
+                        "document.getElementById('test-recovery').checked=true;" +
+                        "document.getElementById('test-recovery').dispatchEvent(new Event('change'));" +
+                        "document.getElementById('test-send').click()");
+                    for (int attempt = 0; attempt < 100 && (fakeMonitor.Writes == 0 || testController.Running); attempt++)
+                        await Task.Delay(50);
+                    if (fakeMonitor.Writes != 1 || session.Candidates[0].Outcome != InputTestOutcome.Inconclusive)
+                        throw new InvalidOperationException("The guided web test did not perform exactly one fake, inconclusive write.");
+                    await view.CoreWebView2.ExecuteScriptAsync(
+                        "document.getElementById('test-observation').value='HDMI';" +
+                        "document.getElementById('test-observation').dispatchEvent(new Event('input'));" +
+                        "document.getElementById('test-worked').click()");
+                    for (int attempt = 0; attempt < 100 &&
+                        session.Candidates[0].Outcome != InputTestOutcome.ConfirmedWorking; attempt++)
+                        await Task.Delay(50);
+                    if (session.Candidates[0].Outcome != InputTestOutcome.ConfirmedWorking)
+                        throw new InvalidOperationException("The guided test did not record the physical observation.");
+                    await view.CoreWebView2.ExecuteScriptAsync("document.getElementById('test-apply').click()");
+                    for (int attempt = 0; attempt < 100 &&
+                        typeof(MainForm).GetField("webInputTests", flags)!.GetValue(form) is not null; attempt++)
+                        await Task.Delay(50);
+                    var proposal = (MonitorProfile?)typeof(MainForm).GetField("activeProfile", flags)!.GetValue(form);
+                    if (proposal is null || proposal.Configured ||
+                        proposal.Inputs[0].TestEvidence.Single().Outcome != InputTestOutcome.ConfirmedWorking)
+                        throw new InvalidOperationException("The guided test did not load an unreviewed proposal.");
+                    typeof(MainForm).GetMethod("RestoreNativeUi", flags)!.Invoke(form,
+                        [new Microsoft.Web.WebView2.Core.WebView2RuntimeNotFoundException()]);
+                    var fallbackMessage = (Label)typeof(MainForm).GetField("errorStatus", flags)!.GetValue(form)!;
+                    if (!(bool)typeof(MainForm).GetField("webInitializationFailed", flags)!.GetValue(form)! ||
+                        !form.Controls.OfType<TableLayoutPanel>().Single().Visible ||
+                        !fallbackMessage.Text.Contains("WebView2 Runtime is missing"))
+                        throw new InvalidOperationException("A missing runtime did not produce the explicit native fallback.");
+                }
+                catch (Exception error) { failure = error; }
+                finally { Application.ExitThread(); }
+            }
+            else if (++ticks >= 200)
+            {
+                failure = new TimeoutException("The main window did not initialize WebView2.");
+                Application.ExitThread();
+            }
+        };
+        form.Shown += (_, _) =>
+        {
+            if (started)
+                return;
+            started = true;
+            if (!(bool)typeof(MainForm).GetField("webUiReady", flags)!.GetValue(form)!)
+            {
+                typeof(MainForm).GetMethod("ShowAdvanced", flags)!.Invoke(form, [1]);
+                var advanced = (Form)typeof(MainForm).GetField("advanced", flags)!.GetValue(form)!;
+                if (advanced.Visible)
+                    failure = new InvalidOperationException("Settings opened a second window during web initialization.");
+            }
+            timer.Start();
+        };
+        Application.Run(form);
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    thread.Join();
+    for (int attempt = 0; Directory.Exists(dataDirectory); attempt++)
+    {
+        try { Directory.Delete(dataDirectory, recursive: true); }
+        catch (IOException) when (attempt < 39) { Thread.Sleep(250); }
+    }
+    if (failure is not null || !ready)
+        throw new InvalidOperationException("WebView2 main-window smoke test failed.", failure);
+    Console.WriteLine("PASS: The main window hosts switch, update, and guided-test flows without new windows.");
+    return;
+}
+
+if (args.Contains("--web-host-smoke"))
+{
+    Exception? failure = null;
+    bool ready = false;
+    string dataDirectory = Path.Combine(Path.GetTempPath(), "connected-display-web-test-" + Guid.NewGuid().ToString("N"));
+    var thread = new Thread(() =>
+    {
+        using var form = new Form { ShowInTaskbar = false, Width = 480, Height = 500 };
+        using var host = new WebUiHost { Dock = DockStyle.Fill };
+        using var timer = new System.Windows.Forms.Timer { Interval = 20000 };
+        form.Controls.Add(host);
+        timer.Tick += (_, _) => { failure = new TimeoutException("The bundled page did not become ready."); form.Close(); };
+        host.Failed += error => { failure = error; form.Close(); };
+        host.CommandReceived += command =>
+        {
+            if (command.Kind == WebUiCommandKind.Ready)
+            {
+                ready = true;
+                host.SendState(new
+                {
+                    generation = 1, monitors = Array.Empty<string>(), selectedIndex = -1,
+                    canSelect = false, canRefresh = true, monitorStatus = "", status = "",
+                    inputs = Array.Empty<object>(), emptyMessage = ""
+                });
+                form.Close();
+            }
+        };
+        form.Shown += async (_, _) =>
+        {
+            timer.Start();
+            try { await host.InitializeAsync(dataDirectory); }
+            catch (Exception error) { failure = error; form.Close(); }
+        };
+        Application.Run(form);
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    thread.Join();
+    for (int attempt = 0; Directory.Exists(dataDirectory); attempt++)
+    {
+        try { Directory.Delete(dataDirectory, recursive: true); }
+        catch (IOException) when (attempt < 39) { Thread.Sleep(250); }
+    }
+    if (failure is not null || !ready)
+        throw new InvalidOperationException("WebView2 bundled-page smoke test failed.", failure);
+    Console.WriteLine("PASS: WebView2 loaded the bundled page and received its ready command.");
+    return;
+}
+
 // A harmless restart target for the published installer's end-to-end smoke test.
 if (args.Length == 3 && args[0] == "--cleanup-update")
 {
@@ -106,6 +413,68 @@ void Check(bool passed, string description)
 }
 if (args.Contains("--daily-updates-only") || args.Contains("--layout-only"))
     goto UiTests;
+Check(AppErrors.Describe(new Microsoft.Web.WebView2.Core.WebView2RuntimeNotFoundException(), ErrorContext.Settings)
+    .Contains("WebView2 Runtime is missing"), "Explain the missing web runtime and native fallback");
+Check(WebUiBridge.Parse(WebUiBridge.PageUrl, """{"command":"switchInput","index":2,"generation":7}""") ==
+    new WebUiCommand(WebUiCommandKind.SwitchInput, 2, 7), "Parse a bounded input command");
+var webDraft = WebUiBridge.Parse(WebUiBridge.PageUrl,
+    """{"command":"saveInputs","generation":7,"checked":true,"inputs":[{"id":"a","name":"HDMI","value":"5","visible":true}]}""");
+Check(webDraft.Kind == WebUiCommandKind.SaveInputs && webDraft.Checked == true &&
+    webDraft.Inputs is [{ Id: "a", Name: "HDMI", Value: "5", Visible: true }],
+    "Parse only the reviewed input draft fields");
+var webQuery = WebUiBridge.Parse(WebUiBridge.PageUrl,
+    """{"command":"queryInputs","generation":7,"checked":false,"inputs":[{"id":"a","name":"HDMI","value":"5","visible":true}]}""");
+Check(webQuery.Kind == WebUiCommandKind.QueryInputs && webQuery.Checked == false && webQuery.Inputs?.Count == 1,
+    "Parse an unreviewed draft for a read-only input inquiry");
+Check(WebUiBridge.Parse(WebUiBridge.PageUrl, """{"command":"restoreInputs","generation":7}""") ==
+    new WebUiCommand(WebUiCommandKind.RestoreInputs, Generation: 7), "Parse a generation-bound restore request");
+Check(WebUiBridge.Parse(WebUiBridge.PageUrl,
+    """{"command":"confirmInput","requestId":3,"accepted":false,"checked":false}""") ==
+    new WebUiCommand(WebUiCommandKind.ConfirmInput, Checked: false, RequestId: 3, Accepted: false),
+    "Parse an explicit response to an identified switch confirmation");
+Check(WebUiBridge.Parse(WebUiBridge.PageUrl,
+    """{"command":"confirmUpdate","requestId":2,"accepted":false}""") ==
+    new WebUiCommand(WebUiCommandKind.ConfirmUpdate, RequestId: 2, Accepted: false),
+    "Parse an explicit response to an identified update confirmation");
+var startWebTests = WebUiBridge.Parse(WebUiBridge.PageUrl,
+    """{"command":"startInputTests","generation":7,"checked":false,"inputs":[{"id":"a","name":"HDMI","value":"5","visible":true,"test":true}]}""");
+Check(startWebTests.Inputs is [{ Test: true }] && startWebTests.Kind == WebUiCommandKind.StartInputTests,
+    "Parse selected guided-test candidates without accepting client evidence");
+Check(WebUiBridge.Parse(WebUiBridge.PageUrl,
+    """{"command":"observeInputTest","requestId":2,"index":0,"accepted":true,"observation":"HDMI"}""") ==
+    new WebUiCommand(WebUiCommandKind.ObserveInputTest, Index: 0, RequestId: 2, Accepted: true, Observation: "HDMI"),
+    "Parse an identified physical test observation");
+Check(WebUiBridge.Parse(WebUiBridge.PageUrl,
+    """{"command":"sendInputTest","requestId":2,"index":0,"checked":true,"generation":7}""") ==
+    new WebUiCommand(WebUiCommandKind.SendInputTest, Index: 0, Generation: 7, Checked: true, RequestId: 2),
+    "Bind each approved test command to the current web state");
+foreach (string json in new[]
+{
+    """{"command":"switchInput","index":-1,"generation":1}""",
+    """{"command":"switchInput","index":0,"generation":1,"value":15}""",
+    """{"command":"refresh","command":"switchInput"}""",
+    """{"command":"refresh","extra":true}""",
+    """{"command":"unknown"}""",
+    """{"command":"switchInput","index":0}""",
+    """{"command":"switchInput","index":0,"generation":1.5}""",
+    """{"command":"selectMonitor","index":"0","generation":1}""",
+    """{"command":"saveInputs","generation":1,"checked":true,"inputs":[{"id":"a","name":"HDMI","value":"5","visible":true,"evidence":[] }]}""",
+    """{"command":"queryInputs","generation":1,"checked":false,"inputs":[{"id":"a","name":"HDMI","value":"5","visible":true,"evidence":[]}]}""",
+    """{"command":"saveInputs","generation":1,"checked":true,"inputs":[{"id":"a","name":"HDMI","name":"DP","value":"5","visible":true}]}""",
+    """{"command":"confirmInput","requestId":0,"accepted":true,"checked":false}""",
+    """{"command":"confirmUpdate","requestId":1,"accepted":true,"checked":false}""",
+    """{"command":"startInputTests","generation":1,"checked":false,"inputs":[{"id":"a","name":"HDMI","value":"5","visible":true,"test":true,"evidence":[]}]}""",
+    """{"command":"sendInputTest","requestId":1,"index":0,"checked":true,"generation":1,"value":15}""",
+    """{"command":"sendInputTest","requestId":1,"index":0,"checked":true}""",
+    new string(' ', 4097)
+})
+{
+    try { WebUiBridge.Parse(WebUiBridge.PageUrl, json); Check(false, "Reject invalid bridge command"); }
+    catch (InvalidOperationException) { Check(true, "Reject invalid bridge command"); }
+}
+try { WebUiBridge.Parse("https://app.connected-display.local/other.html", """{"command":"refresh"}""");
+    Check(false, "Reject untrusted bridge origin"); }
+catch (InvalidOperationException) { Check(true, "Reject untrusted bridge origin"); }
 Check(StartupRegistration.MatchesCommand("\"C:\\Apps\\OdysseyInputSwitcher.exe\" --tray",
     @"C:\Apps\ConnectedDisplayInputSelector.exe", legacyName: true) &&
     !StartupRegistration.MatchesCommand("\"C:\\Other\\OdysseyInputSwitcher.exe\" --tray",
@@ -168,6 +537,41 @@ try
         cancellation.ThrowIfCancellationRequested();
         return Task.CompletedTask;
     }
+    var webSession = InputTesting.Create("device-a", testProfile, ["a"]);
+    var webMonitor = new ScriptedInputMonitor { CurrentValue = 15 };
+    int webSaves = 0;
+    using (var controller = new WebInputTestController(webSession, webMonitor, () => true,
+        () => webSaves++, testProfile, () => { }, ImmediateDelay))
+    {
+        try { controller.RunAsync(0, false).GetAwaiter().GetResult(); Check(false, "Reject test without recovery approval"); }
+        catch (InvalidOperationException) { Check(webMonitor.Writes == 0, "Recovery approval is required before a web test"); }
+        controller.RunAsync(0, true).GetAwaiter().GetResult();
+        Check(webMonitor.Writes == 1 && webSaves >= 3 && webSession.Candidates[0].Outcome == InputTestOutcome.Inconclusive,
+            "The web test records one command and remains inconclusive before physical observation");
+        controller.Observe(0, true, "HDMI");
+        Check(controller.Propose(false).Inputs[0].Name == "HDMI" && !controller.Propose(false).Configured,
+            "The web test proposal preserves physical evidence and still requires review");
+    }
+    var canceledMonitor = new ScriptedInputMonitor { CurrentValue = 15 };
+    using (var canceledTest = new WebInputTestController(InputTesting.Create("device-a", testProfile, ["a"]),
+        canceledMonitor, () => true, () => { }, testProfile, () => { },
+        (_, token) => Task.Delay(Timeout.InfiniteTimeSpan, token)))
+    {
+        Task pending = canceledTest.RunAsync(0, true);
+        canceledTest.Stop();
+        pending.GetAwaiter().GetResult();
+        Check(canceledMonitor.Writes == 0 && !canceledTest.Running,
+            "Stopping during the countdown prevents the web test write");
+    }
+    var failedJournalMonitor = new ScriptedInputMonitor { CurrentValue = 15 };
+    using (var failedJournal = new WebInputTestController(InputTesting.Create("device-a", testProfile, ["a"]),
+        failedJournalMonitor, () => true, () => throw new IOException("Journal unavailable"),
+        testProfile, () => { }, ImmediateDelay))
+    {
+        try { failedJournal.RunAsync(0, true).GetAwaiter().GetResult(); Check(false, "Reject an unavailable test journal"); }
+        catch (IOException) { Check(!failedJournal.JournalAvailable && failedJournalMonitor.Writes == 0,
+            "A journal failure prevents the test command and disables further testing"); }
+    }
     var workingConnection = new ScriptedInputMonitor { CurrentValue = 15 };
     workingConnection.BeforeWrite = () =>
     {
@@ -187,6 +591,17 @@ try
         proposal.Inputs[0].TestEvidence.Single().Outcome == InputTestOutcome.ConfirmedWorking &&
         session.Original.Inputs[0].Name == "My HDMI",
         "A physical observation names the working candidate while preserving the pre-test profile and requiring final review");
+    var unchangedEdit = InputTesting.Clone(proposal);
+    unchangedEdit.Inputs[0].Value = "5";
+    var retainedEvidence = MonitorProfiles.PrepareEditedProfile(unchangedEdit, proposal);
+    Check(retainedEvidence.Inputs[0].TestEvidence.Count == 1 &&
+        !ReferenceEquals(retainedEvidence.Inputs[0].TestEvidence, proposal.Inputs[0].TestEvidence),
+        "Profile editing preserves independent evidence for the same name and numeric command");
+    var changedEdit = InputTesting.Clone(proposal);
+    changedEdit.Inputs[0].Name = "Other HDMI";
+    var clearedEvidence = MonitorProfiles.PrepareEditedProfile(changedEdit, proposal);
+    Check(clearedEvidence.Inputs[0].TestEvidence.Count == 0,
+        "Profile editing discards supplied evidence when the input name changes");
     var restoredSession = InputTesting.Load(journal, "DEVICE-A");
     Check(restoredSession.Candidates[0].Outcome == InputTestOutcome.ConfirmedWorking,
         "Confirmed results survive a restart and exact case-insensitive monitor identity matching");
@@ -1223,6 +1638,23 @@ var layoutThread = new Thread(() =>
             generic.RenderMonitorProfile(MonitorProfiles.FromCapabilities("(vcp(60(0F 10 11 12)))"),
                 "generic-test", genericMonitor);
             var grid = (DataGridView)typeof(MainForm).GetField("profileGrid", flags)!.GetValue(generic)!;
+            var stageWebDraft = typeof(MainForm).GetMethod("ApplyWebInputDraft", flags)!;
+            var unreviewedDraft = new WebUiCommand(WebUiCommandKind.QueryInputs, Checked: false,
+                Inputs: [new WebInputEdit("0x000F", "Draft input", "0x0F", true)]);
+            stageWebDraft.Invoke(generic, [unreviewedDraft, false]);
+            Check(grid.Rows.Count == 2 && grid.Rows[0].Cells[0].Value is string name && name == "Draft input" && !review.Checked,
+                "A web inquiry stages unsaved edits without marking them reviewed or activating switching");
+            try
+            {
+                stageWebDraft.Invoke(generic, [unreviewedDraft, true]);
+                Check(false, "Reject an unreviewed web save");
+            }
+            catch (System.Reflection.TargetInvocationException error) when (error.InnerException is InvalidOperationException)
+            {
+                Check(!review.Checked, "An unreviewed web save cannot enable reviewed inputs");
+            }
+            generic.RenderMonitorProfile(MonitorProfiles.FromCapabilities("(vcp(60(0F 10 11 12)))"),
+                "generic-test", genericMonitor);
             grid.Rows[0].Cells[0].Value = "Work PC & dock";
             grid.Rows[0].Cells[1].Value = "0x1234";
             grid.Rows[1].Cells[2].Value = false;

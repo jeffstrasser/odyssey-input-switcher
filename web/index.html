@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+  <title>Connected Display</title>
+  <link rel="stylesheet" href="app.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <main>
+    <header><strong>Connected Display</strong><button id="settings">Settings</button></header>
+    <div id="home">
+    <section class="display">
+      <label for="monitors">Selected display</label>
+      <select id="monitors" disabled><option>No monitor selected</option></select>
+      <p id="monitor-status"></p>
+    </section>
+    <section aria-labelledby="inputs-heading">
+      <h1 id="inputs-heading">Switch input</h1>
+      <div id="inputs" class="cards"></div>
+      <p id="empty"></p>
+    </section>
+    <footer><span id="status" role="status" aria-live="polite"></span><button id="refresh">Refresh displays</button></footer>
+    </div>
+    <div id="settings-view" hidden>
+      <div class="settings-heading"><h1>Settings</h1><button id="back">Back to display</button></div>
+      <nav aria-label="Settings sections">
+        <button data-tab="general" aria-pressed="true">General</button>
+        <button data-tab="inputs" aria-pressed="false">Inputs</button>
+        <button data-tab="advanced" aria-pressed="false">Advanced</button>
+      </nav>
+      <section id="general" class="settings-panel">
+        <h2>General</h2>
+        <label class="setting-row"><span><strong>Run at Windows startup</strong><small>Starts in the system tray.</small></span><input id="startup" type="checkbox"></label>
+        <label class="setting-row"><span><strong>Ask before switching inputs</strong><small>Confirm before sending a command.</small></span><input id="confirmation" type="checkbox"></label>
+        <h3>Default display</h3>
+        <p id="monitor-details"></p>
+        <div class="actions"><button id="save-default">Save selected as default</button><button id="clear-default">Clear default</button></div>
+      </section>
+      <section id="input-settings" class="settings-panel" hidden>
+        <h2>Inputs</h2>
+        <p id="profile-explanation"></p>
+        <div id="input-editor"></div>
+        <div class="actions"><button id="add-input">Add input</button><button id="discard-inputs">Discard edits</button></div>
+        <div class="actions input-actions">
+          <button id="query-inputs">Query monitor</button>
+          <button id="start-tests">Test selected inputs</button>
+          <button id="resume-tests">Resume saved tests</button>
+          <button id="restore-inputs">Restore previous inputs</button>
+          <button id="import-inputs">Use previous settings</button>
+          <button id="import-preset">Use Odyssey preset</button>
+        </div>
+        <p>Query reads candidates without switching. The Odyssey preset is for development and may not apply to this display; review it before saving.</p>
+        <label class="setting-row"><span><strong>I reviewed these input names and values</strong><small>Saving does not switch inputs.</small></span><input id="review-inputs" type="checkbox"></label>
+        <button id="save-inputs">Save monitor inputs</button>
+      </section>
+      <section id="advanced" class="settings-panel" hidden>
+        <h2>Diagnostics</h2>
+        <p id="diagnostic-summary"></p>
+        <button id="read-diagnostics">Read monitor diagnostics</button>
+        <pre id="diagnostic-log" aria-label="Diagnostic log" tabindex="0"></pre>
+        <label class="setting-row"><span><strong>Detailed monitor logging</strong><small>Saves monitor communication locally.</small></span><input id="logging" type="checkbox"></label>
+        <p id="logging-status"></p>
+        <div class="actions"><button id="open-log">Open log folder</button><button id="updates">Check for updates</button></div>
+        <p id="settings-status" role="status" aria-live="polite"></p>
+        <p id="version"></p>
+        <button id="quit">Quit app</button>
+      </section>
+    </div>
+    <div id="error-panel" hidden><p id="error" role="alert"></p><button id="dismiss-error">Dismiss</button></div>
+  </main>
+  <dialog id="switch-dialog" aria-labelledby="switch-title" aria-describedby="switch-warning">
+    <h2 id="switch-title"></h2>
+    <p id="switch-warning"></p>
+    <label class="setting-row"><span>Do not show me this again</span><input id="suppress-confirmation" type="checkbox"></label>
+    <div class="actions"><button id="cancel-switch" autofocus>Cancel</button><button id="confirm-switch">Switch</button></div>
+  </dialog>
+  <dialog id="update-dialog" aria-labelledby="update-title" aria-describedby="update-description">
+    <h2 id="update-title">Update available</h2>
+    <p id="update-description"></p>
+    <div class="actions"><button id="cancel-update" autofocus>Not now</button><button id="confirm-update">Download and install</button></div>
+  </dialog>
+  <dialog id="replace-dialog" aria-labelledby="replace-title">
+    <h2 id="replace-title">Replace unsaved edits?</h2>
+    <p>The current input edits will be discarded. The replacement still needs review before saving.</p>
+    <div class="actions"><button id="cancel-replace" autofocus>Cancel</button><button id="confirm-replace">Replace edits</button></div>
+  </dialog>
+  <dialog id="test-dialog" aria-labelledby="test-title" aria-describedby="test-warning">
+    <h2 id="test-title">Test monitor inputs</h2>
+    <p id="test-warning">Tests switch the display and may hide this app. Inspect the monitor's Source indicator, return to this PC manually, and report what actually happened. Each approved step sends one command, with no automatic retry or guaranteed restore. Readbacks do not confirm a physical input.</p>
+    <label for="test-candidate">Input to test</label>
+    <select id="test-candidate"></select>
+    <label class="setting-row"><span>I can return using the monitor's physical Source control.</span><input id="test-recovery" type="checkbox"></label>
+    <p id="test-status" role="status" aria-live="polite"></p>
+    <label for="test-observation">Physical input observed</label>
+    <input id="test-observation" type="text" maxlength="48">
+    <div class="actions input-actions">
+      <button id="test-send">Test selected input</button>
+      <button id="test-worked">I saw this physical input</button>
+      <button id="test-failed">Confirmed no change</button>
+    </div>
+    <label class="setting-row"><span>Hide confirmed nonworking inputs in the proposed configuration.</span><input id="test-hide-failures" type="checkbox"></label>
+    <div class="actions"><button id="test-stop">Stop / close</button><button id="test-apply">Review proposed configuration</button></div>
+  </dialog>
+</body>
+</html>
