@@ -2697,8 +2697,9 @@ var layoutThread = new Thread(() =>
             $"rows={string.Join(",", mainLayout.GetRowHeights())}, " +
             $"controls={string.Join("; ", mainLayout.Controls.Cast<Control>().Select(control => $"{control.GetType().Name}: {control.Bounds}"))})");
         Check(advanced.ClientSize.Width == Math.Ceiling(650 * advanced.DeviceDpi / 96d) &&
-            advanced.ClientSize.Height <= 600 * advanced.DeviceDpi / 96d,
-            $"Settings initially fits a DPI-scaled compact window (client={advanced.ClientSize}, DPI={advanced.DeviceDpi})");
+            advanced.ClientSize.Height - settingsVersion.Height <= 600 * advanced.DeviceDpi / 96d,
+            $"Settings initially fits a DPI-scaled compact window plus its version footer " +
+            $"(client={advanced.ClientSize}, footer={settingsVersion.Height}, DPI={advanced.DeviceDpi})");
         inputValues[1].Text = "0x1234";
         string[] originalValues = inputValues.Select(field => field.Text).ToArray();
         string namesDirectory = Path.Combine(AppContext.BaseDirectory, "names-test-" + Guid.NewGuid().ToString("N"));
