@@ -7,6 +7,18 @@ using System.Text;
 using System.Text.Json;
 using ConnectedDisplayInputSelector;
 
+void DeleteWebViewDataDirectory(string path)
+{
+    for (int attempt = 0; Directory.Exists(path); attempt++)
+    {
+        try { Directory.Delete(path, recursive: true); }
+        catch (Exception error) when (attempt < 39 && error is IOException or UnauthorizedAccessException)
+        {
+            Thread.Sleep(250);
+        }
+    }
+}
+
 if (args.Contains("--web-tray-smoke"))
 {
     Exception? failure = null;
@@ -58,11 +70,7 @@ if (args.Contains("--web-tray-smoke"))
     thread.SetApartmentState(ApartmentState.STA);
     thread.Start();
     thread.Join();
-    for (int attempt = 0; Directory.Exists(dataDirectory); attempt++)
-    {
-        try { Directory.Delete(dataDirectory, recursive: true); }
-        catch (IOException) when (attempt < 39) { Thread.Sleep(250); }
-    }
+    DeleteWebViewDataDirectory(dataDirectory);
     if (failure is not null)
         throw new InvalidOperationException("WebView2 tray startup smoke test failed.", failure);
     Console.WriteLine("PASS: Tray-only startup opens the main window for an in-window confirmation.");
@@ -283,11 +291,7 @@ if (args.Contains("--web-main-smoke"))
     thread.SetApartmentState(ApartmentState.STA);
     thread.Start();
     thread.Join();
-    for (int attempt = 0; Directory.Exists(dataDirectory); attempt++)
-    {
-        try { Directory.Delete(dataDirectory, recursive: true); }
-        catch (IOException) when (attempt < 39) { Thread.Sleep(250); }
-    }
+    DeleteWebViewDataDirectory(dataDirectory);
     if (failure is not null || !ready)
         throw new InvalidOperationException("WebView2 main-window smoke test failed.", failure);
     Console.WriteLine("PASS: The main window hosts switch, update, and guided-test flows without new windows.");
@@ -332,11 +336,7 @@ if (args.Contains("--web-host-smoke"))
     thread.SetApartmentState(ApartmentState.STA);
     thread.Start();
     thread.Join();
-    for (int attempt = 0; Directory.Exists(dataDirectory); attempt++)
-    {
-        try { Directory.Delete(dataDirectory, recursive: true); }
-        catch (IOException) when (attempt < 39) { Thread.Sleep(250); }
-    }
+    DeleteWebViewDataDirectory(dataDirectory);
     if (failure is not null || !ready)
         throw new InvalidOperationException("WebView2 bundled-page smoke test failed.", failure);
     Console.WriteLine("PASS: WebView2 loaded the bundled page and received its ready command.");
