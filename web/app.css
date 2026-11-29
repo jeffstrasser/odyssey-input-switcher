@@ -1,0 +1,52 @@
+:root { color-scheme: light; font-family: "Segoe UI Variable", "Segoe UI", sans-serif; color: #122744; background: #f5f8fc; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 720px; margin: auto; padding: 22px; }
+header, footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+header { margin-bottom: 24px; }
+button, select { font: inherit; }
+button { cursor: pointer; }
+button:focus-visible, select:focus-visible { outline: 3px solid #2467c9; outline-offset: 3px; }
+button:disabled, select:disabled { cursor: default; opacity: .58; }
+header button, footer button { color: #244e83; background: #e8f0fb; border: 0; border-radius: 10px; padding: 10px 12px; }
+.settings-heading { display: flex; justify-content: space-between; align-items: center; }
+.settings-heading h1 { font-size: 1.4rem; margin: 0 0 16px; }
+nav, .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.input-actions { margin-top: 12px; }
+nav { margin-bottom: 16px; }
+nav button, .actions button, .settings-heading button, .settings-panel > button, #error-panel button {
+  border: 1px solid #c9daef; border-radius: 9px; background: white; color: #244e83; padding: 9px 12px;
+}
+nav button[aria-pressed="true"] { background: #dcecff; border-color: #9ebfe7; color: #173d6d; }
+.settings-panel { background: white; border: 1px solid #dce8f8; border-radius: 16px; padding: 18px; }
+.settings-panel h2 { font-size: 1.05rem; margin: 0 0 14px; }
+.settings-panel h3 { font-size: .9rem; margin: 20px 0 8px; }
+.settings-panel p { white-space: pre-wrap; font-size: .86rem; color: #405877; }
+.setting-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 12px 0; }
+.setting-row small { display: block; color: #536982; margin-top: 4px; }
+.setting-row input { width: 20px; height: 20px; accent-color: #2467c9; }
+pre { max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; background: #f5f8fc; border-radius: 8px; padding: 12px; font-size: .8rem; }
+.input-editor-row { border: 1px solid #dce8f8; border-radius: 10px; padding: 12px; margin-bottom: 10px; }
+.input-editor-row label { display: block; font-size: .83rem; font-weight: 600; margin-bottom: 8px; }
+.input-editor-row input[type="text"] { display: block; width: 100%; margin-top: 5px; padding: 8px; border: 1px solid #b8cce4; border-radius: 7px; font: inherit; }
+.input-editor-row button { border: 1px solid #c9daef; border-radius: 7px; padding: 6px 10px; background: white; }
+dialog { max-width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; border: 1px solid #d5e5fa; border-radius: 16px; padding: 22px; color: #122744; box-shadow: 0 16px 48px #12274433; }
+dialog::backdrop { background: #10233a80; }
+dialog p { white-space: pre-wrap; }
+dialog input[type="text"] { display: block; width: 100%; margin-top: 5px; padding: 8px; border: 1px solid #b8cce4; border-radius: 7px; font: inherit; }
+.display { padding: 18px; border: 1px solid #d5e5fa; border-radius: 16px; background: #e1efff; }
+.display label { display: block; font-size: .86rem; font-weight: 650; color: #355a86; margin-bottom: 8px; }
+select { width: 100%; padding: 9px; border: 1px solid #b8cce4; border-radius: 8px; background: white; color: #122744; }
+p { line-height: 1.45; }
+.display p { margin: 8px 0 0; color: #435d7d; font-size: .85rem; }
+h1 { font-size: .95rem; margin: 24px 0 12px; }
+.cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.card { min-height: 88px; padding: 15px; border: 1px solid #dce8f8; border-radius: 14px; background: #fff; text-align: left; color: #122744; font-weight: 650; overflow-wrap: anywhere; }
+.card:hover:not(:disabled) { background: #eff6ff; }
+.card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.card::before { content: "\25A3"; display: block; color: #497fc3; font-size: 19px; margin-bottom: 8px; }
+#empty, #error { font-size: .9rem; }
+#error { color: #982c29; }
+footer { margin-top: 20px; font-size: .85rem; }
+#settings-version { color: #536982; font-size: .8rem; }
+@media (forced-colors: active) { .display, .card, button, select { border: 1px solid ButtonText; } }

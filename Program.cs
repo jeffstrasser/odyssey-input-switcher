@@ -1,4 +1,4 @@
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal static class Program
 {
@@ -41,7 +41,7 @@ internal static class Program
                     return;
             }
         }
-        using var form = new MainForm(startInTray);
+        using var form = new MainForm(startInTray, useWebUi: true);
         if (updateDirectory is not null)
         {
             form.InitializationCompleted += async (_, _) =>

@@ -1,6 +1,6 @@
 using System.Globalization;
 
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal static class InputValue
 {

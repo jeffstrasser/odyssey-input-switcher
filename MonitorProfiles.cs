@@ -4,7 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
-namespace OdysseyInputSwitcher;
+namespace ConnectedDisplayInputSelector;
 
 internal sealed class MonitorInput
 {
@@ -12,22 +12,51 @@ internal sealed class MonitorInput
     public string Name { get; set; } = "";
     public string Value { get; set; } = "";
     public bool Visible { get; set; } = true;
+    public List<InputTestAttempt> TestEvidence { get; set; } = [];
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<InputConfigurationSource>))]
-internal enum InputConfigurationSource { Unknown, Advertised, UserConfigured }
+internal enum InputConfigurationSource { Unknown, Advertised, UserConfigured, ModelDatabase, BuiltInModel }
 
 internal sealed class MonitorProfile
 {
     public InputConfigurationSource Source { get; set; }
     public List<MonitorInput> Inputs { get; set; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DatabaseProfileId { get; set; }
     internal bool Configured => Source == InputConfigurationSource.UserConfigured;
+    internal bool IsModelProfile => Source is InputConfigurationSource.ModelDatabase or InputConfigurationSource.BuiltInModel;
+    internal bool CanSwitch => Configured || IsModelProfile;
 }
 
 internal sealed record MonitorProfileDiscovery(MonitorProfile Profile, bool Remembered, Exception? Error);
 
 internal static class MonitorProfiles
 {
+    internal static string NextInputName(IEnumerable<string> existing)
+    {
+        var names = existing.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        int number = 1;
+        while (names.Contains($"Input {number}"))
+            number++;
+        return $"Input {number}";
+    }
+
+    internal static MonitorProfile PrepareEditedProfile(MonitorProfile edited, MonitorProfile? previous)
+    {
+        foreach (var input in edited.Inputs)
+        {
+            input.TestEvidence = [];
+            var old = previous?.Inputs.FirstOrDefault(item => item.Id == input.Id);
+            if (old is not null && InputValue.TryParse(old.Value, out uint oldValue) &&
+                InputValue.TryParse(input.Value, out uint newValue) && oldValue == newValue &&
+                old.Name == input.Name)
+                input.TestEvidence = old.TestEvidence;
+        }
+        Validate(edited);
+        return InputTesting.Clone(edited);
+    }
+
     internal static MonitorProfileDiscovery GetOrDiscover(IMonitorConnection monitor, string? identity,
         IReadOnlyDictionary<string, MonitorProfile> profiles)
     {
@@ -96,25 +125,27 @@ internal static class MonitorProfiles
         return new MonitorProfile
         {
             Source = InputConfigurationSource.Advertised,
-            Inputs = inputs.Select(value => new MonitorInput
+            Inputs = inputs.Select((value, index) => new MonitorInput
             {
-                Id = $"0x{value:X4}", Name = $"Input 0x{value:X4}", Value = $"0x{value:X4}"
+                Id = $"0x{value:X4}", Name = $"Input {index + 1}", Value = $"0x{value:X4}"
             }).ToList()
         };
     }
 
     internal static string ReviewExplanation(MonitorProfile profile) => profile.Inputs.Count == 0
-        ? "This monitor didn't report usable input settings. Open Settings > Inputs... and add names and values " +
-            "from its documentation or a known-working configuration. Don't guess values."
+        ? "No model profile is available for this monitor. Open Settings > Advanced > Manual inputs to query it " +
+            "or enter values from its documentation."
         : profile.Source == InputConfigurationSource.Advertised
         ? "The monitor advertised these values, but they may not match its physical inputs. " +
-            "Review and name them in Settings > Inputs..., then save before switching."
+            "Review and name them under Advanced > Manual inputs, then save before switching."
         : "These input values haven't been reviewed for this monitor. Older profiles may have been discovered " +
-            "automatically; imported presets may not apply. Review them in Settings > Inputs..., then save before switching.";
+            "automatically; imported presets may not apply. Review them under Advanced > Manual inputs before switching.";
 
     internal static string Summary(MonitorProfile profile) => profile.Source switch
     {
         InputConfigurationSource.UserConfigured => "User-configured inputs (not hardware-verified)",
+        InputConfigurationSource.ModelDatabase => $"ddccontrol-db profile {profile.DatabaseProfileId} (not verified on this display)",
+        InputConfigurationSource.BuiltInModel => $"Built-in model profile {profile.DatabaseProfileId} (not verified on this display)",
         InputConfigurationSource.Advertised => "Advertised values (not reviewed or hardware-verified)",
         _ => "Unknown input provenance (review required)"
     };
@@ -125,6 +156,9 @@ internal static class MonitorProfiles
             throw new InvalidOperationException("Saved monitor input provenance is invalid.");
         if (profile.Inputs is null)
             throw new InvalidOperationException("Saved monitor inputs are missing.");
+        if (profile.IsModelProfile &&
+            (!DdcControlDatabase.IsModelId(profile.DatabaseProfileId) || profile.Inputs.Count == 0))
+            throw new InvalidOperationException("Saved model profile identity or inputs are missing.");
         var identities = new HashSet<string>(StringComparer.Ordinal);
         foreach (var input in profile.Inputs)
         {
@@ -136,6 +170,13 @@ internal static class MonitorProfiles
                     $"Input names need 1-{InputDisplayNames.MaximumLength} characters without control characters.");
             if (input.Value is null || (input.Value.Trim().Length != 0 && !InputValue.TryParse(input.Value, out _)))
                 throw new InvalidOperationException($"{input.Name} needs a value from 0 to 65535, decimal or 0x hex.");
+            if (input.TestEvidence is null || (input.TestEvidence.Count > 0 && !InputValue.TryParse(input.Value, out _)))
+                throw new InvalidOperationException("Saved input test evidence is invalid.");
+            foreach (var attempt in input.TestEvidence)
+            {
+                InputValue.TryParse(input.Value, out uint value);
+                InputTesting.ValidateEvidence(attempt, value);
+            }
         }
     }
 

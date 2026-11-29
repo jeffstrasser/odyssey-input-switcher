@@ -22,7 +22,7 @@ if ($SigningMode -eq 'SelfSigned') {
     Write-Warning 'Self-signed Authenticode does not establish public Windows trust or guarantee fewer SmartScreen warnings.'
 }
 if (!$Version) {
-    [xml]$project = Get-Content -LiteralPath 'OdysseyInputSwitcher.csproj'
+    [xml]$project = Get-Content -LiteralPath 'ConnectedDisplayInputSelector.csproj'
     $Version = [string]$project.Project.PropertyGroup.Version
 }
 if ($Version -notmatch '^([1-9]\d*|\d+\.\d+\.\d+)$') { throw 'Version must be a positive whole number or a legacy MAJOR.MINOR.PATCH.' }
@@ -61,12 +61,18 @@ if (Test-Path $localSdk) {
 if ($LASTEXITCODE -ne 0) { throw 'Monitor icon generation failed.' }
 & $dotnet run --project 'tests\SwitcherTests.csproj' -c Release
 if ($LASTEXITCODE -ne 0) { throw 'Hardware-free tests failed.' }
+& $dotnet run --project 'tests\SwitcherTests.csproj' -c Release -- --web-main-smoke
+if ($LASTEXITCODE -ne 0) { throw 'WebView2 main-window smoke test failed.' }
+& $dotnet run --project 'tests\SwitcherTests.csproj' -c Release -- --web-tray-smoke
+if ($LASTEXITCODE -ne 0) { throw 'WebView2 tray startup smoke test failed.' }
+& $dotnet run --project 'tests\SwitcherTests.csproj' -c Release -- --web-host-smoke
+if ($LASTEXITCODE -ne 0) { throw 'WebView2 host smoke test failed.' }
 $targets = @($Architecture)
 if ($Architecture -eq 'all') { $targets = @('win-x64', 'win-arm64') }
 foreach ($target in $targets) {
-    $executable = "dist\$target\OdysseyInputSwitcher.exe"
+    $executable = "dist\$target\ConnectedDisplayInputSelector.exe"
     if (Test-Path -LiteralPath $executable) { Remove-Item -LiteralPath $executable }
-    & $dotnet publish 'OdysseyInputSwitcher.csproj' -c Release -r $target --self-contained true `
+    & $dotnet publish 'ConnectedDisplayInputSelector.csproj' -c Release -r $target --self-contained true `
         -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
         -p:PublishTrimmed=false "-p:Version=$Version" "-p:OutputPath=bin\Publish\$target\" -o "dist\$target"
     if ($LASTEXITCODE -ne 0) { throw "Publish failed: $target" }
@@ -75,16 +81,16 @@ foreach ($target in $targets) {
             -Thumbprint $SigningCertificateThumbprint -TimestampUrl $TimestampServer
     }
     Copy-Item 'README.md' "dist\$target\README.md"
-    Compress-Archive -LiteralPath "dist\$target\OdysseyInputSwitcher.exe", "dist\$target\README.md" `
-        -DestinationPath "dist\OdysseyInputSwitcher-$target.zip" -CompressionLevel Optimal -Force
+    Compress-Archive -LiteralPath "dist\$target\ConnectedDisplayInputSelector.exe", "dist\$target\README.md" `
+        -DestinationPath "dist\ConnectedDisplayInputSelector-$target.zip" -CompressionLevel Optimal -Force
     $testArchitecture = 'X64'
     if ($target -eq 'win-arm64') { $testArchitecture = 'Arm64' }
     & $dotnet run --project 'tests\SwitcherTests.csproj' -c Release -- `
-        --verify-package "dist\OdysseyInputSwitcher-$target.zip" $testArchitecture $Version
+        --verify-package "dist\ConnectedDisplayInputSelector-$target.zip" $testArchitecture $Version
     if ($LASTEXITCODE -ne 0) { throw "Package verification failed: $target" }
 }
 if (!$SkipInstaller) {
-    $setup = "dist\OdysseyInputSwitcher-Setup-$Version.exe"
+    $setup = "dist\ConnectedDisplayInputSelector-Setup-$Version.exe"
     if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup }
     $compilerArguments = @("/DAppVersion=$Version", "/DAppFileVersion=$binaryVersion.0")
     if ($SigningMode -eq 'SelfSigned') {
@@ -96,7 +102,7 @@ if (!$SkipInstaller) {
         $signCommand += " -TimestampServer $TimestampServer"
         $compilerArguments += '/DEnableSigning', "/SConnectedDisplaySelfSigned=$signCommand"
     }
-    & $InnoCompiler @compilerArguments 'installer\OdysseyInputSwitcher.iss'
+    & $InnoCompiler @compilerArguments 'installer\ConnectedDisplayInputSelector.iss'
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $setup)) {
         throw 'Universal installer compilation failed.'
     }
@@ -104,8 +110,8 @@ if (!$SkipInstaller) {
         Assert-ReleaseSignature -Path $setup -Thumbprint $signingThumbprint -RequireTimestamp
     }
 }
-$artifacts = @("dist\OdysseyInputSwitcher-$($targets[0]).zip")
-if ($targets.Length -gt 1) { $artifacts += "dist\OdysseyInputSwitcher-$($targets[1]).zip" }
+$artifacts = @("dist\ConnectedDisplayInputSelector-$($targets[0]).zip")
+if ($targets.Length -gt 1) { $artifacts += "dist\ConnectedDisplayInputSelector-$($targets[1]).zip" }
 if (!$SkipInstaller) { $artifacts += $setup }
 $checksums = foreach ($artifact in $artifacts) {
     $hash = Get-FileHash -LiteralPath $artifact -Algorithm SHA256
