@@ -48,9 +48,8 @@ internal static class MonitorModelLibrary
 
     internal static MonitorModelEntry[] Browse(DdcControlDatabase? database, IEnumerable<MonitorModelEntry> custom)
     {
-        var catalog = (database?.Browse() ?? []).ToList();
-        if (!catalog.Any(item => item.Id == "SAM773D"))
-            catalog.AddRange(DdcControlDatabase.AvailableProfiles(null, @"\\?\DISPLAY#SAM773D#built-in"));
+        var catalog = (database?.Browse() ?? []).Where(item => item.Id != "SAM773D").ToList();
+        catalog.AddRange(DdcControlDatabase.AvailableProfiles(null, @"\\?\DISPLAY#SAM773D#built-in"));
         return custom.Concat(catalog.Select(item =>
                 new MonitorModelEntry(ManufacturerName(item.Id[..3]), item.ToString(), item.Profile)))
             .OrderByDescending(item => item.Custom)

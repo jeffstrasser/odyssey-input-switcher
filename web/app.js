@@ -227,6 +227,8 @@ byId("confirm-model").addEventListener("click", () => {
 });
 document.getElementById("refresh").addEventListener("click", () => send({ command: "refresh" }));
 monitors.addEventListener("change", () => send({ command: "selectMonitor", index: Number(monitors.value), generation }));
+byId("model-monitor").addEventListener("change", event =>
+  send({ command: "selectMonitor", index: Number(event.target.value), generation }));
 window.chrome.webview.addEventListener("message", event => {
   const state = event.data;
   if (!Array.isArray(state.monitors)) {
@@ -270,11 +272,17 @@ window.chrome.webview.addEventListener("message", event => {
   }
   document.getElementById("error").textContent = state.error || "";
   byId("error-panel").hidden = !state.error;
-  monitors.replaceChildren();
-  if (!state.monitors.length) monitors.add(new Option("No monitor selected", "-1"));
-  state.monitors.forEach((name, index) => monitors.add(new Option(name, String(index))));
-  monitors.selectedIndex = state.selectedIndex;
-  monitors.disabled = !state.canSelect;
+  for (const selector of [monitors, byId("model-monitor")]) {
+    selector.replaceChildren();
+    if (state.selectedIndex < 0) {
+      const placeholder = new Option(state.monitors.length ? "Choose a display" : "No monitor detected", "-1");
+      placeholder.disabled = true;
+      selector.add(placeholder);
+    }
+    state.monitors.forEach((name, index) => selector.add(new Option(name, String(index))));
+    selector.value = String(state.selectedIndex);
+    selector.disabled = !state.canSelect || !state.monitors.length;
+  }
   document.getElementById("monitor-status").textContent = state.monitorStatus;
   document.getElementById("status").textContent = state.status;
   byId("settings-status").textContent = state.status;

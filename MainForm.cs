@@ -2125,7 +2125,9 @@ internal sealed class MainForm : Form
         string? identity = UniqueIdentity(selected, monitors.SelectedIndex, CurrentIdentities());
         var matches = DdcControlDatabase.AvailableProfiles(modelDatabase, identity);
         profiles.TryGetValue(identity ?? "", out var saved);
-        var profile = connectionProfiles.GetValueOrDefault(selected) ?? (saved is { CanSwitch: true } ? saved
+        var profile = DdcControlDatabase.ModelIdFromInterface(identity) == "SAM773D"
+            ? matches[0].Profile
+            : connectionProfiles.GetValueOrDefault(selected) ?? (saved is { CanSwitch: true } ? saved
             : matches.FirstOrDefault()?.Profile ?? saved ?? new MonitorProfile());
         RenderMonitorProfile(profile, identity, selected, matches: matches);
         Append(selected.DisplayName + ": " + MonitorProfiles.Summary(profile));
@@ -2135,7 +2137,7 @@ internal sealed class MainForm : Form
     {
         bool ready = !busy && !confirming && !exiting && SelectedMonitor is { } monitor && monitor == profileMonitor;
         configureManually.Enabled = ready;
-        browseModels.Enabled = ready && modelProfileChoice.Items.Count == 0;
+        browseModels.Enabled = ready;
         modelProfileChoice.Enabled = ready && modelProfileChoice.Items.Count > 0;
         applyModelProfile.Enabled = modelProfileChoice.Enabled && profileStoreAvailable &&
             modelProfileChoice.SelectedItem is DdcControlProfile chosen && chosen.Id != activeProfile?.DatabaseProfileId;
