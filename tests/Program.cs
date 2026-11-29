@@ -100,10 +100,116 @@ if (args.Contains("--web-main-smoke"))
                     var host = (WebUiHost)typeof(MainForm).GetField("webUi", flags)!.GetValue(form)!;
                     ready = host.Visible && !form.MainMenuStrip!.Visible &&
                         !form.Controls.OfType<TableLayoutPanel>().Single().Visible;
+                    var view = host.Controls.OfType<Microsoft.Web.WebView2.WinForms.WebView2>().Single();
+                    string compactLayout = await view.CoreWebView2.ExecuteScriptAsync("""
+                        (() => {
+                          const home = document.getElementById("home");
+                          const settings = document.getElementById("settings-view");
+                          const error = document.getElementById("error-panel");
+                          const cards = document.getElementById("inputs");
+                          const monitorStatus = document.getElementById("monitor-status");
+                          const status = document.getElementById("status");
+                          const empty = document.getElementById("empty");
+                          const original = {
+                            home: home.hidden, settings: settings.hidden, error: error.hidden,
+                            cards: [...cards.childNodes], monitorStatus: monitorStatus.textContent,
+                            status: status.textContent, empty: empty.textContent
+                          };
+                          try {
+                            home.hidden = false;
+                            settings.hidden = true;
+                            error.hidden = true;
+                            monitorStatus.textContent = "Selected automatically";
+                            status.textContent = "Ready";
+                            empty.textContent = "";
+                            return [3, 6].every(count => {
+                              cards.replaceChildren(...Array.from({ length: count }, (_, index) => {
+                                const button = document.createElement("button");
+                                button.className = "card";
+                                button.textContent = ["DisplayPort", "HDMI", "Micro HDMI"][index % 3];
+                                return button;
+                              }));
+                              return document.documentElement.scrollHeight <= innerHeight &&
+                                document.documentElement.scrollWidth <= innerWidth &&
+                                [...cards.children, document.querySelector("footer")].every(element => {
+                                  const bounds = element.getBoundingClientRect();
+                                  return bounds.top >= 0 && bounds.bottom <= innerHeight &&
+                                    bounds.left >= 0 && bounds.right <= innerWidth;
+                                });
+                            });
+                          } finally {
+                            home.hidden = original.home;
+                            settings.hidden = original.settings;
+                            error.hidden = original.error;
+                            cards.replaceChildren(...original.cards);
+                            monitorStatus.textContent = original.monitorStatus;
+                            status.textContent = original.status;
+                            empty.textContent = original.empty;
+                          }
+                        })()
+                        """);
+                    if (compactLayout != "true")
+                        throw new InvalidOperationException("The main controls do not fit in the existing window without scrolling.");
+                    string generalLayout = await view.CoreWebView2.ExecuteScriptAsync("""
+                        (() => {
+                          const home = document.getElementById("home");
+                          const settings = document.getElementById("settings-view");
+                          const error = document.getElementById("error-panel");
+                          const details = document.getElementById("monitor-details");
+                          const modelStatus = document.getElementById("model-profile-status");
+                          const selectedTab = document.querySelector('[data-advanced-tab][aria-pressed="true"]');
+                          const original = {
+                            home: home.hidden, settings: settings.hidden, error: error.hidden,
+                            details: details.textContent, modelStatus: modelStatus.textContent,
+                            tab: selectedTab ? selectedTab.dataset.advancedTab : "general"
+                          };
+                          try {
+                            home.hidden = true;
+                            settings.hidden = false;
+                            error.hidden = true;
+                            showTab("general");
+                            const nav = document.getElementById("advanced-nav");
+                            const general = [
+                              "Selected: Samsung Odyssey G9\nSaved default: Samsung Odyssey G9",
+                              "Selected: Samsung Odyssey G9\nSaved default: DISPLAY\\SAM773D\\5&12345678&0&UID123456789"
+                            ].map(text => {
+                              details.textContent = text;
+                              return document.documentElement.scrollHeight <= innerHeight &&
+                                document.documentElement.scrollWidth <= innerWidth;
+                            });
+                            const advancedNavHidden = getComputedStyle(nav).display === "none";
+                            showTab("advanced");
+                            modelStatus.textContent = "Using the selected model profile.";
+                            return {
+                              advancedNavHidden,
+                              general,
+                              advancedNavVisible: getComputedStyle(nav).display !== "none",
+                              advancedFits: document.documentElement.scrollHeight <= innerHeight &&
+                                document.documentElement.scrollWidth <= innerWidth,
+                              advancedHeight: document.documentElement.scrollHeight,
+                              viewport: innerHeight
+                            };
+                          } finally {
+                            details.textContent = original.details;
+                            modelStatus.textContent = original.modelStatus;
+                            showTab(original.tab);
+                            home.hidden = original.home;
+                            settings.hidden = original.settings;
+                            error.hidden = original.error;
+                          }
+                        })()
+                        """);
+                    using (var layout = JsonDocument.Parse(generalLayout))
+                    {
+                        if (!layout.RootElement.GetProperty("advancedNavHidden").GetBoolean() ||
+                            !layout.RootElement.GetProperty("general").EnumerateArray().All(result => result.GetBoolean()) ||
+                            !layout.RootElement.GetProperty("advancedNavVisible").GetBoolean() ||
+                            !layout.RootElement.GetProperty("advancedFits").GetBoolean())
+                            throw new InvalidOperationException("Settings do not fit without scrolling: " + generalLayout);
+                    }
                     typeof(MainForm).GetMethod("HandleWebCommand", flags)!.Invoke(form,
                         [new WebUiCommand(WebUiCommandKind.SwitchInput, Index: 0,
                             Generation: (int)typeof(MainForm).GetField("webStateGeneration", flags)!.GetValue(form)!)]);
-                    var view = host.Controls.OfType<Microsoft.Web.WebView2.WinForms.WebView2>().Single();
                     string expectedVersion = JsonSerializer.Serialize(
                         $"Build version: {ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion)}");
                     string footerFits = await view.CoreWebView2.ExecuteScriptAsync($$"""
