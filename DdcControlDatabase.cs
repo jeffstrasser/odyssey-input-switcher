@@ -125,11 +125,8 @@ internal sealed class DdcControlDatabase(Dictionary<string, XElement> models, XE
 
     internal static IReadOnlyList<DdcControlProfile> AvailableProfiles(DdcControlDatabase? database, string? identity)
     {
-        var matches = database?.Match(identity);
-        if (matches is { Count: > 0 })
-            return matches;
         if (ModelIdFromInterface(identity) != "SAM773D")
-            return [];
+            return database?.Match(identity) ?? [];
         var profile = MonitorProfiles.FromLegacy(InputSettings.Resolve(null), InputDisplayNames.Resolve(null),
             InputVisibility.Resolve(null));
         profile.Source = InputConfigurationSource.BuiltInModel;

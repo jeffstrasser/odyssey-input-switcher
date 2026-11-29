@@ -254,6 +254,39 @@ if (args.Contains("--web-main-smoke"))
                     if (proposal is null || proposal.Configured ||
                         proposal.Inputs[0].TestEvidence.Single().Outcome != InputTestOutcome.ConfirmedWorking)
                         throw new InvalidOperationException("The guided test did not load an unreviewed proposal.");
+                    using var odyssey = new NativeMonitor(0, "G93SD", "G93SD", @"\\?\DISPLAY#SAM773D#test");
+                    var fakeInventory = new MonitorInventory();
+                    fakeInventory.Monitors.AddRange([monitor, odyssey]);
+                    typeof(MainForm).GetField("inventory", flags)!.SetValue(form, fakeInventory);
+                    var monitorSelector = (ComboBox)typeof(MainForm).GetField("monitors", flags)!.GetValue(form)!;
+                    typeof(MainForm).GetField("stale", flags)!.SetValue(form, false);
+                    monitorSelector.Items.AddRange([monitor, odyssey]);
+                    monitorSelector.SelectedIndex = -1;
+                    typeof(MainForm).GetMethod("UpdateControls", flags)!.Invoke(form, null);
+                    for (int attempt = 0; attempt < 100; attempt++)
+                    {
+                        if (await view.CoreWebView2.ExecuteScriptAsync(
+                            "document.getElementById('model-monitor').options.length === 3 && !document.getElementById('model-monitor').disabled") == "true")
+                            break;
+                        if (attempt == 99)
+                            throw new TimeoutException("The model page did not offer a display selector when no display was selected.");
+                        await Task.Delay(50);
+                    }
+                    await view.CoreWebView2.ExecuteScriptAsync(
+                        "document.getElementById('model-monitor').value='1';" +
+                        "document.getElementById('model-monitor').dispatchEvent(new Event('change'))");
+                    for (int attempt = 0; attempt < 100; attempt++)
+                    {
+                        if (monitorSelector.SelectedIndex == 1 && await view.CoreWebView2.ExecuteScriptAsync(
+                            "!document.getElementById('browse-models').disabled && document.getElementById('model-monitor').value === '1'") == "true")
+                            break;
+                        if (attempt == 99)
+                            throw new TimeoutException("Selecting a display in model profiles did not enable the model browser.");
+                        await Task.Delay(50);
+                    }
+                    if (((MonitorProfile)typeof(MainForm).GetField("activeProfile", flags)!.GetValue(form)!).Source !=
+                        InputConfigurationSource.BuiltInModel)
+                        throw new InvalidOperationException("The selected Odyssey did not receive its built-in default.");
                     typeof(MainForm).GetMethod("RestoreNativeUi", flags)!.Invoke(form,
                         [new Microsoft.Web.WebView2.Core.WebView2RuntimeNotFoundException()]);
                     var fallbackMessage = (Label)typeof(MainForm).GetField("errorStatus", flags)!.GetValue(form)!;
@@ -495,6 +528,11 @@ DdcControlDatabase FixtureDatabase()
             <monitor name="VESA"><controls><control address="0x60"><value value="17"/></control></controls></monitor>
             """);
         Write("monitor/SAM2000.xml", """<monitor name="Dell Example (VGA)"><include file="DEL2000"/></monitor>""");
+        Write("monitor/SAM773D.xml", """
+            <monitor name="Odyssey from database"><controls><control address="0x60">
+              <value value="17" name="HDMI"/>
+            </control></controls></monitor>
+            """);
     }
     archive.Position = 0;
     return DdcControlDatabase.Read(archive);
@@ -510,6 +548,13 @@ static void SelectManualInputs(Form settings)
 if (args.Contains("--daily-updates-only") || args.Contains("--layout-only"))
     goto UiTests;
 var modelCatalog = FixtureDatabase();
+var odysseyDefaults = DdcControlDatabase.AvailableProfiles(modelCatalog, @"\\?\DISPLAY#SAM773D#test");
+Check(odysseyDefaults is [{ Profile.Source: InputConfigurationSource.BuiltInModel }] &&
+    odysseyDefaults[0].Profile.Inputs.Select(input => input.Value).SequenceEqual(["0x0F", "0x05", "0x06"]),
+    "The G93SD built-in default wins even if a database entry exists");
+Check(MonitorModelLibrary.Browse(modelCatalog, []).Single(entry => entry.Profile.DatabaseProfileId == "SAM773D")
+    .Profile.Source == InputConfigurationSource.BuiltInModel,
+    "The model browser offers the built-in G93SD default instead of a conflicting database entry");
 const string DatabaseDisplay = @"\\?\DISPLAY#DEL2000#test-path";
 var matchedProfiles = modelCatalog.Match(DatabaseDisplay);
 Check(matchedProfiles.Select(item => item.Id).SequenceEqual(["DEL2000", "DEL1001"]),
@@ -1770,7 +1815,8 @@ var layoutThread = new Thread(() =>
             typeof(MainForm).GetMethod("ShowSettings", catalogFlags)!.Invoke(catalogForm, [modelTab]);
             var choices = (ComboBox)Field("modelProfileChoice");
             var apply = (Button)Field("applyModelProfile");
-            Check(choices.Items.Count == 2 && !apply.Enabled, "The exact profile is already active and alternatives are exposed");
+            Check(choices.Items.Count == 2 && !apply.Enabled && ((Button)Field("browseModels")).Enabled,
+                "The exact profile is active and both alternatives and the full model browser are available");
             choices.SelectedIndex = 1;
             Check(((MonitorProfile)Field("activeProfile")).DatabaseProfileId == "DEL2000",
                 "Browsing database profiles doesn't change the active mapping");
@@ -1835,6 +1881,13 @@ var layoutThread = new Thread(() =>
                 ((ToolStripMenuItem[])Field("trayInputs")).All(item => item.Enabled),
                 "The G93SD receives an exact built-in mapping in both switching surfaces, even offline");
             Set("modelDatabase", FixtureDatabase());
+            saved[g93sd.StableId!] = customMapping;
+            Set("profiles", saved);
+            selector.SelectedIndex = 0;
+            selector.SelectedIndex = 2;
+            Check(((MonitorProfile)Field("activeProfile")).Source == InputConfigurationSource.BuiltInModel &&
+                ((Button)Field("browseModels")).Enabled && saved[g93sd.StableId!].Inputs.Single().Name == "My HDMI",
+                "Reselecting a G93SD uses its defaults without deleting saved edits and still permits browsing");
             selector.SelectedIndex = 1;
             Check(((MonitorProfile)Field("activeProfile")).Inputs.Single().Name == "My HDMI",
                 "Returning to the unrecognized monitor reuses its local mapping");
