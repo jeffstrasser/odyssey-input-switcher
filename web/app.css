@@ -30,6 +30,7 @@ nav button[aria-pressed="true"] { background: #dcecff; border-color: #9ebfe7; co
 .setting-row small { display: block; color: #536982; margin-top: 4px; }
 .setting-row input { width: 20px; height: 20px; accent-color: #2467c9; }
 .settings-panel > button { margin-top: 6px; }
+.settings-panel .actions button { padding: 4px 8px; }
 pre { max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; background: #f5f8fc; border-radius: 8px; padding: 12px; font-size: .8rem; }
 .input-editor-row { border: 1px solid #dce8f8; border-radius: 10px; padding: 12px; margin-bottom: 10px; }
 .input-editor-row label { display: block; font-size: .83rem; font-weight: 600; margin-bottom: 8px; }
@@ -42,7 +43,7 @@ dialog input[type="text"] { display: block; width: 100%; margin-top: 5px; paddin
 .display { padding: 12px; border: 1px solid #d5e5fa; border-radius: 14px; background: #e1efff; }
 .display label { display: block; font-size: .86rem; font-weight: 650; color: #355a86; margin-bottom: 5px; }
 select { width: 100%; padding: 7px; border: 1px solid #b8cce4; border-radius: 8px; background: white; color: #122744; }
-#model-settings select { padding: 5px 7px; }
+#model-settings select { padding: 3px 7px; }
 p { line-height: 1.45; }
 .display p { margin: 6px 0 0; color: #435d7d; font-size: .85rem; }
 .display p:empty, #empty:empty { display: none; }
@@ -56,4 +57,5 @@ h1 { font-size: .95rem; margin: 14px 0 8px; }
 #error { color: #982c29; }
 footer { margin-top: 12px; font-size: .85rem; }
 footer span { min-width: 0; }
+#settings-version { margin-top: 4px; color: #536982; font-size: .8rem; }
 @media (forced-colors: active) { .display, .card, button, select { border: 1px solid ButtonText; } }

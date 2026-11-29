@@ -321,6 +321,7 @@ window.chrome.webview.addEventListener("message", event => {
   byId("version").textContent = state.version
     ? `Connected Display Input Selector · ${state.version}\nCreator: Jeffrey Strasser (jeffstrasser)\nArchitecture: ${state.architecture}\nhttps://github.com/jeffstrasser/odyssey-input-switcher`
     : "";
+  byId("settings-version").textContent = state.version ? `Build version: ${state.version}` : "";
   if (state.confirmation) {
     if (confirmationId !== state.confirmation.id) {
       confirmationId = state.confirmation.id;

@@ -210,6 +210,27 @@ if (args.Contains("--web-main-smoke"))
                     typeof(MainForm).GetMethod("HandleWebCommand", flags)!.Invoke(form,
                         [new WebUiCommand(WebUiCommandKind.SwitchInput, Index: 0,
                             Generation: (int)typeof(MainForm).GetField("webStateGeneration", flags)!.GetValue(form)!)]);
+                    string expectedVersion = JsonSerializer.Serialize(
+                        $"Build version: {ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion)}");
+                    string footerFits = await view.CoreWebView2.ExecuteScriptAsync($$"""
+                        (() => {
+                          document.getElementById('settings').click();
+                          const footer = document.getElementById('settings-version');
+                          const fits = ['general', 'inputs', 'advanced', 'diagnostics', 'development'].every(tab => {
+                            showTab(tab);
+                            const panel = [...document.querySelectorAll('.settings-panel')].find(item => !item.hidden);
+                            const rect = footer.getBoundingClientRect();
+                            return footer.textContent === {{expectedVersion}} && rect.height > 0 &&
+                              rect.top >= panel.getBoundingClientRect().bottom &&
+                              rect.right <= document.documentElement.clientWidth &&
+                              parseFloat(getComputedStyle(footer).fontSize) < parseFloat(getComputedStyle(document.body).fontSize);
+                          });
+                          document.getElementById('back').click();
+                          return fits;
+                        })()
+                        """);
+                    if (footerFits != "true")
+                        throw new InvalidOperationException("The web build-version footer is missing or overlaps Settings content.");
                     async Task WaitForDialog(string id)
                     {
                         for (int attempt = 0; attempt < 100; attempt++)
@@ -2603,6 +2624,10 @@ var layoutThread = new Thread(() =>
         Check(advanced.FormBorderStyle == FormBorderStyle.FixedSingle && !advanced.MaximizeBox,
             "Advanced window cannot be manually resized or maximized");
         var settingsTabs = advanced.Controls.OfType<TabControl>().Single();
+        var settingsVersion = advanced.Controls.OfType<Label>().Single();
+        Check(settingsVersion.Text ==
+            $"Build version: {ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion)}",
+            "Settings footer displays the running assembly version");
         Check(settingsTabs.TabPages.Cast<TabPage>().Select(tab => tab.Text)
             .SequenceEqual(["General", "Advanced"]),
             "Settings keeps manual input configuration out of everyday preferences");
@@ -2810,6 +2835,7 @@ var layoutThread = new Thread(() =>
         typeof(MainForm).GetMethod("SetStatus",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(main, [""]);
         main.Show();
+        advanced.Show(main);
         foreach (float size in new[] { 10f, 16f, 24f, 10f })
         {
             using var font = new System.Drawing.Font("Segoe UI", size);
@@ -2860,6 +2886,12 @@ var layoutThread = new Thread(() =>
                     page.PerformLayout();
                     typeof(MainForm).GetMethod("SizeSettingsWindow",
                         System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(main, null);
+                    Check(settingsVersion.Visible && settingsVersion.Font.Size < advanced.Font.Size &&
+                        settingsVersion.Height >= settingsVersion.GetPreferredSize(
+                            new System.Drawing.Size(settingsVersion.Width, 0)).Height &&
+                        settingsVersion.Bottom == advanced.ClientSize.Height &&
+                        settingsTabs.Bottom <= settingsVersion.Top,
+                        $"Build version remains readable below every settings tab at {size}pt");
                     var panel = page.Controls.OfType<TableLayoutPanel>().Single();
                     panel.PerformLayout();
                     foreach (var actions in panel.Controls.OfType<TableLayoutPanel>())
