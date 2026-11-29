@@ -1,30 +1,36 @@
-:root { color-scheme: light; font-family: "Segoe UI Variable", "Segoe UI", sans-serif; color: #122744; background: #f5f8fc; }
+:root { color-scheme: light; font-family: "Segoe UI Variable", "Segoe UI", sans-serif; font-size: 14px; color: #122744; background: #f5f8fc; }
 * { box-sizing: border-box; }
 body { margin: 0; }
-main { max-width: 720px; margin: auto; padding: 22px; }
+main { max-width: 720px; margin: auto; padding: 14px; }
 header, footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-header { margin-bottom: 24px; }
+header { margin-bottom: 12px; }
+main:has(#settings-view:not([hidden])) > header { display: none; }
 button, select { font: inherit; }
 button { cursor: pointer; }
 button:focus-visible, select:focus-visible { outline: 3px solid #2467c9; outline-offset: 3px; }
 button:disabled, select:disabled { cursor: default; opacity: .58; }
-header button, footer button { color: #244e83; background: #e8f0fb; border: 0; border-radius: 10px; padding: 10px 12px; }
-.settings-heading { display: flex; justify-content: space-between; align-items: center; }
-.settings-heading h1 { font-size: 1.4rem; margin: 0 0 16px; }
-nav, .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+header button, footer button { color: #244e83; background: #e8f0fb; border: 0; border-radius: 9px; padding: 7px 10px; }
+.settings-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+.settings-heading h1 { font-size: 1.2rem; margin: 0; }
+nav, .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .input-actions { margin-top: 12px; }
-nav { margin-bottom: 16px; }
+nav { margin-bottom: 8px; }
+nav[hidden] { display: none; }
+#advanced-nav button { font-size: .85rem; padding: 5px 7px; }
 nav button, .actions button, .settings-heading button, .settings-panel > button, #error-panel button {
-  border: 1px solid #c9daef; border-radius: 9px; background: white; color: #244e83; padding: 9px 12px;
+  border: 1px solid #c9daef; border-radius: 9px; background: white; color: #244e83; padding: 6px 9px;
 }
 nav button[aria-pressed="true"] { background: #dcecff; border-color: #9ebfe7; color: #173d6d; }
-.settings-panel { background: white; border: 1px solid #dce8f8; border-radius: 16px; padding: 18px; }
-.settings-panel h2 { font-size: 1.05rem; margin: 0 0 14px; }
-.settings-panel h3 { font-size: .9rem; margin: 20px 0 8px; }
-.settings-panel p { white-space: pre-wrap; font-size: .86rem; color: #405877; }
+.settings-panel { background: white; border: 1px solid #dce8f8; border-radius: 14px; padding: 12px; }
+.settings-panel h2 { font-size: 1.05rem; margin: 0 0 8px; }
+.settings-panel h3 { font-size: .9rem; margin: 10px 0 5px; }
+.settings-panel p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .86rem; color: #405877; margin: 6px 0; line-height: 1.3; }
 .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 12px 0; }
+.settings-panel .setting-row { padding: 6px 0; }
 .setting-row small { display: block; color: #536982; margin-top: 4px; }
 .setting-row input { width: 20px; height: 20px; accent-color: #2467c9; }
+.settings-panel > button { margin-top: 6px; }
+.settings-panel .actions button { padding: 4px 8px; }
 pre { max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; background: #f5f8fc; border-radius: 8px; padding: 12px; font-size: .8rem; }
 .input-editor-row { border: 1px solid #dce8f8; border-radius: 10px; padding: 12px; margin-bottom: 10px; }
 .input-editor-row label { display: block; font-size: .83rem; font-weight: 600; margin-bottom: 8px; }
@@ -34,18 +40,22 @@ dialog { max-width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 32p
 dialog::backdrop { background: #10233a80; }
 dialog p { white-space: pre-wrap; }
 dialog input[type="text"] { display: block; width: 100%; margin-top: 5px; padding: 8px; border: 1px solid #b8cce4; border-radius: 7px; font: inherit; }
-.display { padding: 18px; border: 1px solid #d5e5fa; border-radius: 16px; background: #e1efff; }
-.display label { display: block; font-size: .86rem; font-weight: 650; color: #355a86; margin-bottom: 8px; }
-select { width: 100%; padding: 9px; border: 1px solid #b8cce4; border-radius: 8px; background: white; color: #122744; }
+.display { padding: 12px; border: 1px solid #d5e5fa; border-radius: 14px; background: #e1efff; }
+.display label { display: block; font-size: .86rem; font-weight: 650; color: #355a86; margin-bottom: 5px; }
+select { width: 100%; padding: 7px; border: 1px solid #b8cce4; border-radius: 8px; background: white; color: #122744; }
+#model-settings select { padding: 3px 7px; }
 p { line-height: 1.45; }
-.display p { margin: 8px 0 0; color: #435d7d; font-size: .85rem; }
-h1 { font-size: .95rem; margin: 24px 0 12px; }
-.cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.card { min-height: 88px; padding: 15px; border: 1px solid #dce8f8; border-radius: 14px; background: #fff; text-align: left; color: #122744; font-weight: 650; overflow-wrap: anywhere; }
+.display p { margin: 6px 0 0; color: #435d7d; font-size: .85rem; }
+.display p:empty, #empty:empty { display: none; }
+h1 { font-size: .95rem; margin: 14px 0 8px; }
+.cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.card { display: flex; align-items: center; gap: 9px; min-height: 58px; padding: 10px; border: 1px solid #dce8f8; border-radius: 12px; background: #fff; text-align: left; color: #122744; font-weight: 650; overflow-wrap: anywhere; }
 .card:hover:not(:disabled) { background: #eff6ff; }
 .card:last-child:nth-child(odd) { grid-column: 1 / -1; }
-.card::before { content: "\25A3"; display: block; color: #497fc3; font-size: 19px; margin-bottom: 8px; }
+.card::before { content: "\25A3"; flex: none; color: #497fc3; font-size: 16px; }
 #empty, #error { font-size: .9rem; }
 #error { color: #982c29; }
-footer { margin-top: 20px; font-size: .85rem; }
+footer { margin-top: 12px; font-size: .85rem; }
+footer span { min-width: 0; }
+#settings-version { margin-top: 4px; color: #536982; font-size: .8rem; }
 @media (forced-colors: active) { .display, .card, button, select { border: 1px solid ButtonText; } }
