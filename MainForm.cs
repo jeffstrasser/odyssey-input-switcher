@@ -98,7 +98,6 @@ internal sealed class MainForm : Form
         Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Monitor to configure"
     };
     private bool syncingSettingsMonitor, presentingSetup;
-    private readonly Button developmentPreset = MakeButton("Use working Odyssey values");
     private readonly CheckBox detailedLogging = new()
     {
         Text = "Log detailed monitor communications (off by default)",
@@ -148,8 +147,17 @@ internal sealed class MainForm : Form
     };
     private readonly Func<IMonitorConnection, Func<bool>, CancellationToken, Task<MonitorInputInquiry>> queryInputs;
     private readonly Func<InputTestDialog, Form, DialogResult> showInputTests;
+    private readonly Action<IMonitorConnection, uint> sendInput;
+    private readonly Func<IMonitorConnection, uint> readInput;
+    private readonly Func<NativeMonitor, int, uint, uint, Task<(DialogResult Result, bool SuppressFuture)>>? confirmSwitchedInput;
+    private Form? postSwitchConfirmation;
+    private readonly Func<NativeMonitor, MonitorModelRecommendation, Task<bool?>>? showModelRecommendation;
+    private Dictionary<string, MonitorProfile?> modelChoices = new(StringComparer.OrdinalIgnoreCase);
+    private bool modelChoicesStoreAvailable = true;
+    private bool presentingModelRecommendation;
     private string ProfilesPath => Path.Combine(SettingsDirectory, "monitor-profiles.json");
     private string CustomModelsPath => Path.Combine(SettingsDirectory, MonitorModelLibrary.FileName);
+    private string ModelChoicesPath => Path.Combine(SettingsDirectory, MonitorModelLibrary.ChoicesFileName);
     private readonly ToolStripMenuItem trayAllInputsHidden = new("All inputs hidden - Advanced > Manual inputs")
     {
         Enabled = false, Visible = false
@@ -197,6 +205,7 @@ internal sealed class MainForm : Form
     private bool webInputTestsStopping;
     private WebModelDialog? webModelDialog;
     private TaskCompletionSource<MonitorModelEntry?>? webModelDialogResult;
+    private Action? webModelDialogDeclined;
     private MonitorModelEntry[] webModelEntries = [];
     private MonitorProfile? webCustomModelMapping;
     private int webModelDialogId;
@@ -222,12 +231,20 @@ internal sealed class MainForm : Form
         Func<ReleaseUpdater>? updaterFactory = null, string? windowPositionPath = null,
         string? settingsDirectory = null,
         Func<IMonitorConnection, Func<bool>, CancellationToken, Task<MonitorInputInquiry>>? queryInputs = null,
-        Func<InputTestDialog, Form, DialogResult>? showInputTests = null, bool useWebUi = false)
+        Func<InputTestDialog, Form, DialogResult>? showInputTests = null, bool useWebUi = false,
+        Action<IMonitorConnection, uint>? sendInput = null,
+        Func<NativeMonitor, MonitorModelRecommendation, Task<bool?>>? showModelRecommendation = null,
+        Func<IMonitorConnection, uint>? readInput = null,
+        Func<NativeMonitor, int, uint, uint, Task<(DialogResult Result, bool SuppressFuture)>>? confirmSwitchedInput = null)
     {
         this.startInTray = startInTray;
         this.queryInputs = queryInputs ?? ((monitor, current, cancellation) =>
             InputTesting.QueryAsync(monitor, current, cancellation));
         this.showInputTests = showInputTests ?? ((dialog, owner) => dialog.ShowDialog(owner));
+        this.sendInput = sendInput ?? InputSwitch.Send;
+        this.readInput = readInput ?? (monitor => monitor.ReadInput());
+        this.confirmSwitchedInput = confirmSwitchedInput;
+        this.showModelRecommendation = showModelRecommendation;
         this.useWebUi = useWebUi;
         SettingsDirectory = settingsDirectory ?? AppPaths.SettingsDirectory(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
@@ -648,6 +665,7 @@ internal sealed class MainForm : Form
                 case WebUiCommandKind.CancelModelDialog:
                     if (webModelDialog is null || command.RequestId != webModelDialog.Id)
                         throw new InvalidOperationException("The model form is no longer active.");
+                    webModelDialogDeclined?.Invoke();
                     webModelDialogResult?.TrySetResult(null);
                     break;
                 case WebUiCommandKind.ApplyModelProfile:
@@ -726,14 +744,10 @@ internal sealed class MainForm : Form
                         throw new InvalidOperationException("Previous settings are unavailable for this monitor.");
                     UseLegacyProfile(usePreset: false);
                     break;
-                case WebUiCommandKind.ImportPresetInputs:
-                    if (!profileGrid.Enabled || SelectedMonitor is null || SelectedMonitor != profileMonitor)
-                        throw new InvalidOperationException("The preset is unavailable for this monitor.");
-                    UseLegacyProfile(usePreset: true);
-                    break;
                 case WebUiCommandKind.ConfirmInput:
                     if (webConfirmation is null || command.RequestId != webConfirmation.Id ||
-                        command.Accepted is not bool accepted || command.Checked is not bool suppress)
+                        command.Accepted is not bool accepted || command.Checked is not bool suppress ||
+                        (suppress && !webConfirmation.CanSuppress))
                         throw new InvalidOperationException("The switch confirmation is no longer active.");
                     webConfirmationResult?.TrySetResult((accepted ? DialogResult.Yes : DialogResult.Cancel, suppress));
                     break;
@@ -861,6 +875,11 @@ internal sealed class MainForm : Form
 
     private void CancelWebConfirmation()
     {
+        if (postSwitchConfirmation is { IsDisposed: false } dialog)
+        {
+            dialog.DialogResult = DialogResult.Cancel;
+            dialog.Close();
+        }
         webModelDialogResult?.TrySetResult(null);
         webConfirmationResult?.TrySetResult((DialogResult.Cancel, preferences.SuppressSwitchConfirmation));
     }
@@ -972,7 +991,8 @@ internal sealed class MainForm : Form
         {
             return ConfirmInputSwitch(monitor, index, value);
         }
-        webConfirmation = new WebSwitchConfirmation(++webConfirmationId, displayNames[index], monitor.DisplayName, value);
+        webConfirmation = new WebSwitchConfirmation(++webConfirmationId, displayNames[index], monitor.DisplayName,
+            value, CanSuppress: preferencesStoreAvailable);
         webConfirmationResult = new(TaskCreationOptions.RunContinuationsAsynchronously);
         PublishWebState();
         try { return await webConfirmationResult.Task; }
@@ -981,6 +1001,70 @@ internal sealed class MainForm : Form
             webConfirmation = null;
             webConfirmationResult = null;
             PublishWebState();
+        }
+    }
+
+    private async Task<(DialogResult Result, bool SuppressFuture)> ConfirmSwitchedInputAsync(
+        NativeMonitor monitor, int index, uint value, uint previous)
+    {
+        if (exiting || stale || !Visible)
+            return (DialogResult.Cancel, false);
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        if (confirmSwitchedInput is not null)
+        {
+            try
+            {
+                var response = await confirmSwitchedInput(monitor, index, value, previous)
+                    .WaitAsync(InputSwitch.ConfirmationTimeout);
+                return elapsed.Elapsed < InputSwitch.ConfirmationTimeout ? response : (DialogResult.Cancel, false);
+            }
+            catch (TimeoutException) { return (DialogResult.Cancel, false); }
+        }
+        if (useWebUi && webUiReady && !webInitializationFailed)
+        {
+            webConfirmation = new WebSwitchConfirmation(++webConfirmationId, displayNames[index],
+                monitor.DisplayName, value, PreviousInput: previous,
+                CanSuppress: profileIdentity is not null && preferencesStoreAvailable);
+            webConfirmationResult = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            PublishWebState();
+            try
+            {
+                var response = await webConfirmationResult.Task.WaitAsync(InputSwitch.ConfirmationTimeout);
+                return elapsed.Elapsed < InputSwitch.ConfirmationTimeout ? response : (DialogResult.Cancel, false);
+            }
+            catch (TimeoutException) { return (DialogResult.Cancel, false); }
+            finally
+            {
+                webConfirmation = null;
+                webConfirmationResult = null;
+                PublishWebState();
+            }
+        }
+        var (dialog, suppress) = CreateInputConfirmation(monitor.DisplayName, index, value, previous);
+        using (dialog)
+        using (var timer = new System.Windows.Forms.Timer { Interval = 100 })
+        {
+            var warning = dialog.Controls.OfType<TableLayoutPanel>().Single().Controls
+                .OfType<Label>().Single(label => label.Name == "switchWarning");
+            string warningText = warning.Text;
+            timer.Tick += (_, _) =>
+            {
+                warning.Text = warningText.Replace("10 seconds",
+                    $"{Math.Max(0, (int)Math.Ceiling((InputSwitch.ConfirmationTimeout - elapsed.Elapsed).TotalSeconds))} seconds");
+                if (elapsed.Elapsed >= InputSwitch.ConfirmationTimeout)
+                {
+                    dialog.DialogResult = DialogResult.Cancel;
+                    dialog.Close();
+                }
+            };
+            postSwitchConfirmation = dialog;
+            timer.Start();
+            try
+            {
+                var response = (dialog.ShowDialog(this), suppress.Checked);
+                return elapsed.Elapsed < InputSwitch.ConfirmationTimeout ? response : (DialogResult.Cancel, false);
+            }
+            finally { postSwitchConfirmation = null; }
         }
     }
 
@@ -1079,6 +1163,16 @@ internal sealed class MainForm : Form
                 JsonException or InvalidOperationException)
             {
                 profileStoreAvailable = false;
+                ReportSettingsFailure(error);
+            }
+            try
+            {
+                modelChoices = MonitorModelLibrary.LoadChoices(ModelChoicesPath);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                JsonException or InvalidOperationException)
+            {
+                modelChoicesStoreAvailable = false;
                 ReportSettingsFailure(error);
             }
             LoadPreferences();
@@ -1337,29 +1431,6 @@ internal sealed class MainForm : Form
         diagnosticLayout.Controls.Add(diagnosticActions, 0, 3);
         diagnosticLayout.Controls.Add(log, 0, 4);
         diagnosticTab.Controls.Add(diagnosticLayout);
-        var developmentTab = new TabPage("Development")
-        {
-            BackColor = Canvas, Padding = new Padding(12)
-        };
-        var developmentLayout = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding(12)
-        };
-        developmentLayout.Controls.Add(new Label
-        {
-            Text = "For development purposes only",
-            AutoSize = true, Dock = DockStyle.Top, Font = new Font(Font, FontStyle.Bold)
-        });
-        var developmentActions = MakeSettingsActions();
-        developmentPreset.Click += (_, _) =>
-        {
-            UseLegacyProfile(usePreset: true);
-            ShowSettings(manualInputsTab);
-        };
-        AddSettingsAction(developmentActions, developmentPreset,
-            "Owner-tested Odyssey mapping only: DisplayPort 0x0F, HDMI 0x05, Micro HDMI 0x06. Review and save before use.");
-        developmentLayout.Controls.Add(developmentActions);
-        developmentTab.Controls.Add(developmentLayout);
 
         for (int i = 0; i < inputNames.Length; i++)
         {
@@ -1479,7 +1550,6 @@ internal sealed class MainForm : Form
         advancedTabs.TabPages.Add(modelProfilesTab);
         advancedTabs.TabPages.Add(manualInputsTab);
         advancedTabs.TabPages.Add(diagnosticTab);
-        advancedTabs.TabPages.Add(developmentTab);
         advancedTab.Controls.Add(advancedTabs);
         settingsTabs.TabPages.Add(advancedTab);
         settingsVersion.Text = $"Build version: {ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion)}";
@@ -1727,7 +1797,6 @@ internal sealed class MainForm : Form
         settingsUpdate.Enabled = !busy && !confirming && !exiting && !checkingForUpdates;
         runAtStartup.Enabled = !busy && !exiting;
         diagnostics.Enabled = selected;
-        developmentPreset.Enabled = selected;
         settingsMonitorChoice.Enabled = !busy && !confirming && !stale && !exiting;
         syncingSettingsMonitor = true;
         try
@@ -1997,7 +2066,7 @@ internal sealed class MainForm : Form
     {
         if (exiting || resourcesDisposed)
             return;
-        webModelDialogResult?.TrySetResult(null);
+        CancelWebConfirmation();
         stale = true;
         refreshPending = true;
         monitors.SelectedIndex = -1;
@@ -2049,9 +2118,8 @@ internal sealed class MainForm : Form
         }
         var connected = inventory.Monitors.ToArray();
         var identities = CurrentIdentities();
-        if (!databaseAttempted && connected.Any(monitor => monitor.StableId is { } id &&
-                DdcControlDatabase.ModelIdFromInterface(id) is not null &&
-                MonitorSelection.FindUnique(identities, id) >= 0))
+        if (!databaseAttempted && connected.Any(monitor =>
+                MonitorModelLibrary.TypeKey(monitor.StableId, monitor.DisplayName, monitor.Identified) is not null))
             await LoadModelDatabaseAsync();
         if (exiting || generation != displayGeneration)
         {
@@ -2101,6 +2169,7 @@ internal sealed class MainForm : Form
         {
             PrepareMonitorProfile(reload: true);
             SetSelectionStatus();
+            QueueModelRecommendations();
         }
     }
 
@@ -2134,12 +2203,15 @@ internal sealed class MainForm : Form
             return;
         }
         string? identity = UniqueIdentity(selected, monitors.SelectedIndex, CurrentIdentities());
-        var matches = DdcControlDatabase.AvailableProfiles(modelDatabase, identity);
+        var matches = DdcControlDatabase.AvailableProfiles(modelDatabase, selected.StableId);
+        string? type = MonitorModelLibrary.TypeKey(selected.StableId, selected.DisplayName, selected.Identified);
+        var accepted = type is not null ? modelChoices.GetValueOrDefault(type) : null;
         profiles.TryGetValue(identity ?? "", out var saved);
-        var profile = DdcControlDatabase.ModelIdFromInterface(identity) == "SAM773D"
+        var profile = type == "SAM773D"
             ? matches[0].Profile
             : connectionProfiles.GetValueOrDefault(selected) ?? (saved is { CanSwitch: true } ? saved
-            : matches.FirstOrDefault()?.Profile ?? saved ?? new MonitorProfile());
+            : accepted ?? (type is not null && IsKnownModelType(type) && !modelChoices.ContainsKey(type)
+                ? matches.FirstOrDefault()?.Profile : null) ?? saved ?? new MonitorProfile());
         RenderMonitorProfile(profile, identity, selected, matches: matches);
         Append(selected.DisplayName + ": " + MonitorProfiles.Summary(profile));
     }
@@ -2225,15 +2297,20 @@ internal sealed class MainForm : Form
             !Visible || startInTray)
             return;
         var connected = inventory.Monitors.ToArray();
-        if (!defaultSetupPending || connected.Length == 0)
+        if (connected.Length == 0)
             return;
+        if (!defaultSetupPending)
+        {
+            QueueModelRecommendations();
+            return;
+        }
         presentingSetup = true;
         try
         {
             defaultSetupPending = false;
             if (monitors.SelectedIndex < 0)
                 monitors.SelectedIndex = 0; // Select for editing only; never silently save a default.
-            ShowSettings();
+            ShowSettings(preferences.MonitorSetupCompleted ? null : modelProfilesTab);
             if (!preferences.MonitorSetupCompleted)
             {
                 var updated = new Preferences
@@ -2241,6 +2318,7 @@ internal sealed class MainForm : Form
                     DefaultMonitorId = preferences.DefaultMonitorId,
                     SuppressSwitchConfirmation = preferences.SuppressSwitchConfirmation,
                     MonitorSetupCompleted = true,
+                    ConfirmedInputs = preferences.ConfirmedInputs,
                     DetailedMonitorLogging = preferences.DetailedMonitorLogging
                 };
                 WritePreferences(updated);
@@ -2252,6 +2330,95 @@ internal sealed class MainForm : Form
             ReportSettingsFailure(error);
         }
         finally { presentingSetup = false; }
+        QueueModelRecommendations();
+    }
+
+    private bool IsKnownModelType(string type) => type == "SAM773D" || modelChoices.ContainsKey(type) ||
+        profiles.Any(item => item.Value.CanSwitch &&
+            MonitorModelLibrary.TypeKey(item.Key, "", false) == type);
+
+    private async void QueueModelRecommendations() => await PresentModelRecommendationsAsync();
+
+    private async Task PresentModelRecommendationsAsync()
+    {
+        if (presentingModelRecommendation || presentingSetup || busy || confirming || exiting || stale ||
+            !Visible || startInTray || inventory is null || !modelChoicesStoreAvailable || !profileStoreAvailable ||
+            (useWebUi && !webUiReady && !webInitializationFailed))
+            return;
+        presentingModelRecommendation = true;
+        int generation = displayGeneration;
+        try
+        {
+            var custom = MonitorModelLibrary.Load(CustomModelsPath);
+            foreach (var monitor in inventory.Monitors.ToArray())
+            {
+                if (exiting || stale || generation != displayGeneration || !Visible)
+                    break;
+                var recommendation = MonitorModelLibrary.Recommend(modelDatabase, monitor.StableId,
+                    monitor.DisplayName, custom, monitor.Identified);
+                if (recommendation is null || IsKnownModelType(recommendation.TypeKey))
+                    continue;
+                bool? accepted;
+                string explanation = $"Windows detected {monitor.DisplayName}.\r\n\r\n" +
+                    $"Recommended profile: {recommendation.Model.Manufacturer} {recommendation.Model.Model}\r\n" +
+                    recommendation.Reason + "\r\n\r\nUse this profile for this display type? " +
+                    "This saves input settings without switching the monitor. Mappings are not hardware-verified.";
+                if (showModelRecommendation is null && useWebUi && !webInitializationFailed)
+                {
+                    bool declined = false;
+                    var chosen = await ShowWebModelDialogAsync([recommendation.Model], null, explanation,
+                        () => declined = true);
+                    accepted = chosen is not null ? true : declined ? false : null;
+                }
+                else
+                {
+                    confirming = true;
+                    UpdateControls();
+                    try
+                    {
+                        accepted = showModelRecommendation is not null
+                            ? await showModelRecommendation(monitor, recommendation)
+                            : MessageBox.Show(this, explanation, "New display type", MessageBoxButtons.YesNo,
+                                MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+                    }
+                    finally
+                    {
+                        confirming = false;
+                        UpdateControls();
+                        if (exiting && closeWhenIdle)
+                            Close();
+                    }
+                }
+                if (accepted is null || exiting || stale || generation != displayGeneration || !Visible ||
+                    inventory?.Monitors.Contains(monitor) != true)
+                    break;
+                var updated = new Dictionary<string, MonitorProfile?>(modelChoices, StringComparer.OrdinalIgnoreCase)
+                {
+                    [recommendation.TypeKey] = accepted.Value
+                        ? recommendation.Model.Custom ? MonitorModelLibrary.CopyManualMapping(recommendation.Model.Profile)
+                            : InputTesting.Clone(recommendation.Model.Profile)
+                        : null
+                };
+                WriteSettings(ModelChoicesPath, updated);
+                modelChoices = updated;
+                if (SelectedMonitor is { } selected &&
+                    MonitorModelLibrary.TypeKey(selected.StableId, selected.DisplayName, selected.Identified) == recommendation.TypeKey)
+                    PrepareMonitorProfile(reload: true);
+                Append(accepted.Value
+                    ? $"Accepted recommended model for {recommendation.TypeKey}: {recommendation.Model}."
+                    : $"Declined recommended model for {recommendation.TypeKey}. Choose a model or custom inputs in Settings.");
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            modelChoicesStoreAvailable = false;
+            ReportError(error, ErrorContext.Settings, "Could not recommend or save a monitor model",
+                showDialog: false, guidance: error.Message);
+        }
+        finally
+        {
+            presentingModelRecommendation = false;
+        }
     }
 
     internal void CompleteMonitorSetup(DialogResult answer, int selectedIndex)
@@ -2264,6 +2431,7 @@ internal sealed class MainForm : Form
                 DefaultMonitorId = preferences.DefaultMonitorId,
                 SuppressSwitchConfirmation = preferences.SuppressSwitchConfirmation,
                 MonitorSetupCompleted = true,
+                ConfirmedInputs = preferences.ConfirmedInputs,
                 DetailedMonitorLogging = preferences.DetailedMonitorLogging
             };
             WritePreferences(updated);
@@ -2345,7 +2513,9 @@ internal sealed class MainForm : Form
                 trayMenu.Items.Insert(2 + i, trayInputs[i]);
             }
             allInputsHidden.Text = !profile.CanSwitch
-                ? (monitor is { Identified: false } ? "Windows couldn't identify this monitor's model.\r\n" : "") +
+                ? profile.Inputs.Count == 0 && modelProfileChoice.Items.Count > 0
+                    ? "A model profile is available. Accept the recommendation or choose a profile under Advanced > Model profiles."
+                    : (monitor is { Identified: false } ? "Windows couldn't identify this monitor's model.\r\n" : "") +
                     MonitorProfiles.ReviewExplanation(profile)
                 : switches.Length == 0
                 ? "No inputs configured. Open Settings > Advanced > Manual inputs to add them."
@@ -2377,9 +2547,10 @@ internal sealed class MainForm : Form
         modelProfileChoice.SelectedIndex = activeChoice >= 0 ? activeChoice : choices.Count > 0 ? 0 : -1;
         string modelStatus = monitor is null ? $"Choose a connected monitor.\r\n{databaseStatus}"
             : identity is null ? "Windows couldn't uniquely identify this monitor."
-            : choices.Count > 0 ? $"Default: {choices[0]}" +
+            : choices.Count > 0 ? $"Recommended default: {choices[0]}" +
                 (choices.Count > 1 ? "\r\nSelect another profile if the default doesn't work." : "")
             : modelDatabase is null ? databaseStatus
+            : profile.CanSwitch ? "Using saved model settings. Browse models to choose another profile."
             : "No input mapping for this monitor. Set up its inputs manually.";
         modelProfileStatus.Text = profile.CanSwitch
             ? $"{MonitorProfiles.Summary(profile)}\r\n{modelStatus}" : modelStatus;
@@ -2805,15 +2976,17 @@ internal sealed class MainForm : Form
         }
     }
 
-    private async Task<MonitorModelEntry?> ShowWebModelDialogAsync(MonitorModelEntry[] entries, MonitorProfile? mapping)
+    private async Task<MonitorModelEntry?> ShowWebModelDialogAsync(MonitorModelEntry[] entries, MonitorProfile? mapping,
+        string? recommendation = null, Action? onDeclined = null)
     {
         if (webModelDialog is not null || confirming || busy)
             throw new InvalidOperationException("Another confirmation is already active.");
         webModelEntries = entries;
         webCustomModelMapping = mapping;
+        webModelDialogDeclined = onDeclined;
         webModelDialogResult = new(TaskCreationOptions.RunContinuationsAsynchronously);
         webModelDialog = new(++webModelDialogId, mapping is not null,
-            entries.Select((entry, index) => new WebModelOption(index, entry.Manufacturer, entry.ToString())).ToArray());
+            entries.Select((entry, index) => new WebModelOption(index, entry.Manufacturer, entry.ToString())).ToArray(), recommendation);
         confirming = true;
         UpdateControls();
         try { return await webModelDialogResult.Task; }
@@ -2822,9 +2995,12 @@ internal sealed class MainForm : Form
             webModelDialog = null;
             webModelEntries = [];
             webCustomModelMapping = null;
+            webModelDialogDeclined = null;
             webModelDialogResult = null;
             confirming = false;
             UpdateControls();
+            if (exiting && closeWhenIdle)
+                Close();
         }
     }
 
@@ -2920,12 +3096,14 @@ internal sealed class MainForm : Form
             activeProfile is not { CanSwitch: true } || profileMonitor != selected)
             return;
         int generation = displayGeneration;
+        string? identity = UniqueIdentity(selected, monitors.SelectedIndex, CurrentIdentities());
+        bool requiresConfirmation = !preferences.IsInputConfirmed(identity, value);
         DialogResult answer;
         confirming = true;
         UpdateControls();
         try
         {
-            if (preferences.SuppressSwitchConfirmation)
+            if (preferences.SuppressSwitchConfirmation || !requiresConfirmation)
             {
                 answer = DialogResult.Yes;
             }
@@ -2940,6 +3118,7 @@ internal sealed class MainForm : Form
                         DefaultMonitorId = preferences.DefaultMonitorId,
                         SuppressSwitchConfirmation = confirmation.SuppressFuture,
                         MonitorSetupCompleted = preferences.MonitorSetupCompleted,
+                        ConfirmedInputs = preferences.ConfirmedInputs,
                         DetailedMonitorLogging = preferences.DetailedMonitorLogging
                     };
                     WritePreferences(updated);
@@ -2967,18 +3146,69 @@ internal sealed class MainForm : Form
             QueueRefresh("Connection changed during confirmation");
             return;
         }
+        if (requiresConfirmation)
+        {
+            if (!Visible || startInTray)
+                ShowMainWindow();
+            await EnsureWebUiReadyAsync();
+            if (exiting || stale || !Visible || generation != displayGeneration || SelectedMonitor != selected)
+                return;
+        }
         await RunAsync(async () =>
         {
-            SetStatus("Sending input command...");
-            Append($"Sending VCP 0x60 = {value} (0x{value:X4}) to {selected.Description}.");
+            SetStatus(requiresConfirmation ? "Reading the previous input before switching..." : "Sending input command...");
+            Append($"Switch request: VCP 0x60 = 0x{value:X4} to {selected.Description}.");
+            bool completed = false;
+            bool suppressFuture = false;
             try
             {
-                await Task.Run(() => InputSwitch.Send(selected, value));
-                Append("Windows accepted the command. Physical switching is NOT verified. No readback or retry.");
+                bool kept = await InputSwitch.SendWithRollbackAsync(selected, value, requiresConfirmation,
+                    async previous =>
+                    {
+                        SetStatus("Confirm the new input within 10 seconds, or it will be restored.");
+                        var response = await ConfirmSwitchedInputAsync(selected, index, value, previous);
+                        suppressFuture = response.SuppressFuture;
+                        return response.Result == DialogResult.Yes && !exiting && !stale &&
+                            generation == displayGeneration && SelectedMonitor == selected;
+                    },
+                    () => !exiting && !stale && generation == displayGeneration,
+                    readInput, sendInput);
+                completed = true;
+                Append(kept ? $"Kept input 0x{value:X4}. Windows command acceptance is not physical verification."
+                    : "Input was not confirmed. Windows accepted the command to restore the previous input.");
+                if (!stale)
+                    SetStatus(kept ? "Input command kept." : "Previous input restore command sent.");
+                if (kept && suppressFuture && identity is not null)
+                {
+                    var confirmed = new Dictionary<string, List<uint>>(preferences.ConfirmedInputs, StringComparer.OrdinalIgnoreCase);
+                    confirmed[identity] = confirmed.GetValueOrDefault(identity, []).Append(value).Distinct().ToList();
+                    var updated = new Preferences
+                    {
+                        DefaultMonitorId = preferences.DefaultMonitorId,
+                        SuppressSwitchConfirmation = preferences.SuppressSwitchConfirmation,
+                        MonitorSetupCompleted = preferences.MonitorSetupCompleted,
+                        DetailedMonitorLogging = preferences.DetailedMonitorLogging,
+                        ConfirmedInputs = confirmed
+                    };
+                    try
+                    {
+                        WritePreferences(updated);
+                        preferences = updated;
+                        Append("Saved confirmation opt-out for this monitor and input.");
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+                    {
+                        ReportError(error, ErrorContext.Settings, "Could not save the input confirmation preference", showDialog: false);
+                    }
+                }
             }
             finally
             {
-                QueueRefresh("Input switch attempt completed");
+                if (!completed && !refreshPending)
+                {
+                    stale = true;
+                    SetStatus("The command failed. Refresh displays before trying again.");
+                }
             }
         });
     }
@@ -2995,7 +3225,7 @@ internal sealed class MainForm : Form
     }
 
     internal (Form Dialog, CheckBox Suppress) CreateInputConfirmation(
-        string displayName, int index, uint value)
+        string displayName, int index, uint value, uint? previous = null)
     {
         string inputName = displayNames[index];
         var dialog = new Form
@@ -3030,7 +3260,7 @@ internal sealed class MainForm : Form
         content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         content.Controls.Add(new Label
         {
-            Text = $"Switch to {inputName}?",
+            Text = previous is not null ? $"Keep {inputName}?" : $"Switch to {inputName}?",
             UseMnemonic = false,
             Font = new Font(Font.FontFamily, 16, FontStyle.Bold),
             AutoSize = true,
@@ -3040,8 +3270,12 @@ internal sealed class MainForm : Form
         }, 0, 0);
         content.Controls.Add(new Label
         {
+            Name = "switchWarning",
             Text = $"{displayName}\r\nVCP 0x60 = 0x{value:X4}\r\n\r\n" +
-                "Switching may disconnect this PC. Use the monitor's Source control to return if needed.",
+                (previous is not null
+                    ? $"Confirm within 10 seconds or input 0x{previous:X4} will be restored. " +
+                        "If the DDC/CI connection is lost, use the monitor's Source control to return."
+                    : "Switching may disconnect this PC. Use the monitor's Source control to return if needed."),
             AutoSize = true,
             Dock = DockStyle.Fill,
             MaximumSize = new Size((int)Math.Ceiling(400 * Font.SizeInPoints / 10), 0),
@@ -3050,11 +3284,13 @@ internal sealed class MainForm : Form
         }, 0, 1);
         var suppress = new CheckBox
         {
-            Text = "Do not show me this again",
+            Text = previous is not null ? "Don't confirm again for this input" : "Do not show me this again",
+            Enabled = preferencesStoreAvailable && (previous is null || profileIdentity is not null),
             AutoSize = true,
             AccessibleName = "Do not show input switch confirmation again",
             Margin = new Padding(0, 0, 0, 14)
         };
+        suppress.AccessibleName = suppress.Text;
         content.Controls.Add(suppress, 0, 2);
         var actions = new FlowLayoutPanel
         {
@@ -3063,9 +3299,9 @@ internal sealed class MainForm : Form
             Dock = DockStyle.Fill,
             Margin = Padding.Empty
         };
-        var yes = MakeButton("Switch", primary: true);
+        var yes = MakeButton(previous is not null ? "Keep input" : "Switch", primary: true);
         yes.DialogResult = DialogResult.Yes;
-        var no = MakeButton("Cancel");
+        var no = MakeButton(previous is not null ? "Switch back" : "Cancel");
         no.DialogResult = DialogResult.No;
         actions.Controls.Add(yes);
         actions.Controls.Add(no);
@@ -3244,6 +3480,16 @@ internal sealed class MainForm : Form
                 return;
             preferences = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(PreferencesPath))
                 ?? throw new InvalidOperationException("Saved preferences are empty.");
+            if (preferences.ConfirmedInputs is null)
+                throw new InvalidOperationException("Saved input confirmation preferences are invalid.");
+            var confirmed = new Dictionary<string, List<uint>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (identity, inputs) in preferences.ConfirmedInputs)
+            {
+                if (string.IsNullOrWhiteSpace(identity) || identity.Length > 1024 || inputs is null ||
+                    inputs.Any(value => value > ushort.MaxValue) || !confirmed.TryAdd(identity, inputs))
+                    throw new InvalidOperationException("Saved input confirmation preferences are invalid.");
+            }
+            preferences.ConfirmedInputs = confirmed;
             Append("Loaded monitor preferences from " + PreferencesPath);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
@@ -3334,6 +3580,7 @@ internal sealed class MainForm : Form
                 DefaultMonitorId = identity,
                 SuppressSwitchConfirmation = preferences.SuppressSwitchConfirmation,
                 MonitorSetupCompleted = preferences.MonitorSetupCompleted,
+                ConfirmedInputs = preferences.ConfirmedInputs,
                 DetailedMonitorLogging = preferences.DetailedMonitorLogging
             };
             WritePreferences(updated);
@@ -3359,6 +3606,7 @@ internal sealed class MainForm : Form
                 DefaultMonitorId = preferences.DefaultMonitorId,
                 SuppressSwitchConfirmation = !confirmSwitch.Checked,
                 MonitorSetupCompleted = preferences.MonitorSetupCompleted,
+                ConfirmedInputs = preferences.ConfirmedInputs,
                 DetailedMonitorLogging = preferences.DetailedMonitorLogging
             };
             WritePreferences(updated);
@@ -3385,6 +3633,7 @@ internal sealed class MainForm : Form
                 DefaultMonitorId = preferences.DefaultMonitorId,
                 SuppressSwitchConfirmation = preferences.SuppressSwitchConfirmation,
                 MonitorSetupCompleted = preferences.MonitorSetupCompleted,
+                ConfirmedInputs = preferences.ConfirmedInputs,
                 DetailedMonitorLogging = detailedLogging.Checked
             };
             WritePreferences(updated);
@@ -3431,10 +3680,11 @@ internal sealed class MainForm : Form
     }
 }
 
-internal sealed record WebSwitchConfirmation(int Id, string InputName, string MonitorName, uint Value);
+internal sealed record WebSwitchConfirmation(int Id, string InputName, string MonitorName, uint Value,
+    uint? PreviousInput = null, bool CanSuppress = true);
 internal sealed record WebUpdateConfirmation(int Id, string Version, string InstalledVersion);
 internal sealed record WebModelOption(int Index, string Manufacturer, string Model);
-internal sealed record WebModelDialog(int Id, bool Naming, WebModelOption[] Options);
+internal sealed record WebModelDialog(int Id, bool Naming, WebModelOption[] Options, string? Recommendation = null);
 
 internal sealed class InputCardButton : Button
 {

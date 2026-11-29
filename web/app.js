@@ -6,6 +6,7 @@ let lastProfile = [];
 let profileEditable = false;
 let confirmationId = null;
 let confirmationAnswered = false;
+let confirmationTimer = null;
 let updateConfirmationId = null;
 let updateConfirmationAnswered = false;
 let navigationRevision = 0;
@@ -21,7 +22,7 @@ const inputs = document.getElementById("inputs");
 const byId = id => document.getElementById(id);
 function showTab(tab) {
   for (const [name, id] of [["general", "general"], ["inputs", "input-settings"],
-    ["advanced", "model-settings"], ["diagnostics", "advanced"], ["development", "development"]]) {
+    ["advanced", "model-settings"], ["diagnostics", "advanced"]]) {
     byId(id).hidden = name !== tab;
   }
   byId("advanced-nav").hidden = tab === "general";
@@ -115,7 +116,7 @@ byId("apply-model").addEventListener("click", () => send({
   command: "applyModelProfile", generation, index: byId("model-profiles").selectedIndex
 }));
 for (const [id, command] of [["restore-inputs", "restoreInputs"],
-  ["import-inputs", "importPreviousInputs"], ["import-preset", "importPresetInputs"]]) {
+  ["import-inputs", "importPreviousInputs"]]) {
   byId(id).addEventListener("click", () => {
     if (!editorDirty) { submittedDraft = { rows: JSON.stringify(currentDraft()), monitorRevision: profileMonitorRevision }; send({ command, generation }); return; }
     replaceCommand = { command, generation };
@@ -133,6 +134,7 @@ byId("replace-dialog").addEventListener("cancel", () => { replaceCommand = null;
 function respondToSwitch(accepted) {
   if (confirmationId === null || confirmationAnswered) return;
   confirmationAnswered = true;
+  clearInterval(confirmationTimer);
   send({ command: "confirmInput", requestId: confirmationId, accepted, checked: byId("suppress-confirmation").checked });
   byId("switch-dialog").close();
 }
@@ -199,7 +201,7 @@ function updateModelForm() {
   if (!modelDialogState) return;
   byId("confirm-model").disabled = modelDialogState.naming
     ? !byId("manufacturer-name").value.trim() || !byId("model-name").value.trim()
-    : byId("library-model-choice").selectedIndex < 0;
+    : !modelDialogState.recommendation && byId("library-model-choice").selectedIndex < 0;
 }
 byId("manufacturer-choice").addEventListener("change", () => {
   byId("library-model-choice").replaceChildren();
@@ -223,7 +225,8 @@ byId("confirm-model").addEventListener("click", () => {
   send(modelDialogState.naming
     ? { command: "nameLibraryModel", requestId: modelDialogState.id,
       manufacturer: byId("manufacturer-name").value, model: byId("model-name").value }
-    : { command: "chooseLibraryModel", requestId: modelDialogState.id, index: Number(byId("library-model-choice").value) });
+    : { command: "chooseLibraryModel", requestId: modelDialogState.id,
+      index: modelDialogState.recommendation ? 0 : Number(byId("library-model-choice").value) });
 });
 document.getElementById("refresh").addEventListener("click", () => send({ command: "refresh" }));
 monitors.addEventListener("change", () => send({ command: "selectMonitor", index: Number(monitors.value), generation }));
@@ -241,13 +244,16 @@ window.chrome.webview.addEventListener("message", event => {
   if (state.modelDialog) {
     if (modelDialogState?.id !== state.modelDialog.id) {
       modelDialogState = state.modelDialog;
-      byId("model-title").textContent = modelDialogState.naming ? "Save custom monitor model" : "Choose monitor model";
-      byId("model-description").textContent = modelDialogState.naming
+      byId("model-title").textContent = modelDialogState.recommendation ? "New display type"
+        : modelDialogState.naming ? "Save custom monitor model" : "Choose monitor model";
+      byId("model-description").textContent = modelDialogState.recommendation || (modelDialogState.naming
         ? "Save a reusable local mapping. A custom model with the same manufacturer and name will be replaced."
-        : "Choose the exact model from its documentation. Using this mapping replaces your saved inputs for the selected display, with a recovery backup. No input command is sent.";
-      byId("confirm-model").textContent = modelDialogState.naming ? "Save custom model" : "Use mapping";
+        : "Choose the exact model from its documentation. Using this mapping replaces your saved inputs for the selected display, with a recovery backup. No input command is sent.");
+      byId("confirm-model").textContent = modelDialogState.recommendation ? "Use recommended profile"
+        : modelDialogState.naming ? "Save custom model" : "Use mapping";
+      byId("cancel-model").textContent = modelDialogState.recommendation ? "No, choose manually" : "Cancel";
       byId("model-naming").hidden = !modelDialogState.naming;
-      byId("model-browser").hidden = modelDialogState.naming;
+      byId("model-browser").hidden = modelDialogState.naming || Boolean(modelDialogState.recommendation);
       byId("manufacturer-name").value = byId("model-name").value = "";
       byId("manufacturer-choice").replaceChildren();
       for (const name of new Set(modelDialogState.options.map(entry => entry.manufacturer)))
@@ -326,15 +332,33 @@ window.chrome.webview.addEventListener("message", event => {
     if (confirmationId !== state.confirmation.id) {
       confirmationId = state.confirmation.id;
       confirmationAnswered = false;
-      byId("switch-title").textContent = `Switch to ${state.confirmation.inputName}?`;
-      byId("switch-warning").textContent = `${state.confirmation.monitorName}\nVCP 0x60 = 0x${state.confirmation.value.toString(16).toUpperCase().padStart(4, "0")}\n\nSwitching may disconnect this PC. Use the monitor's Source control to return if needed.`;
+      clearInterval(confirmationTimer);
+      const afterSwitch = state.confirmation.previousInput !== null;
+      byId("switch-title").textContent = `${afterSwitch ? "Keep" : "Switch to"} ${state.confirmation.inputName}?`;
+      const description = `${state.confirmation.monitorName}\nVCP 0x60 = 0x${state.confirmation.value.toString(16).toUpperCase().padStart(4, "0")}\n\n`;
+      if (afterSwitch) {
+        const started = performance.now();
+        const updateCountdown = () => {
+          const seconds = Math.max(0, Math.ceil(10 - (performance.now() - started) / 1000));
+          byId("switch-warning").textContent = `${description}Confirm within ${seconds} seconds or input 0x${state.confirmation.previousInput.toString(16).toUpperCase()} will be restored. If DDC/CI is disconnected, use the monitor's Source control to return.`;
+        };
+        updateCountdown();
+        confirmationTimer = setInterval(updateCountdown, 100);
+      } else {
+        byId("switch-warning").textContent = `${description}Switching may disconnect this PC. Use the monitor's Source control to return if needed.`;
+      }
+      byId("suppression-label").textContent = afterSwitch ? "Don't confirm again for this input" : "Do not show me this again";
+      byId("confirm-switch").textContent = afterSwitch ? "Keep input" : "Switch";
+      byId("cancel-switch").textContent = afterSwitch ? "Switch back" : "Cancel";
       byId("suppress-confirmation").checked = false;
+      byId("suppress-confirmation").disabled = !state.confirmation.canSuppress;
       if (!byId("switch-dialog").open) byId("switch-dialog").showModal();
       byId("cancel-switch").focus();
     }
   } else {
     confirmationId = null;
     confirmationAnswered = false;
+    clearInterval(confirmationTimer);
     if (byId("switch-dialog").open) byId("switch-dialog").close();
   }
   if (state.updateConfirmation) {
@@ -353,7 +377,7 @@ window.chrome.webview.addEventListener("message", event => {
   profileEditable = Boolean(state.canEditInputs);
   byId("profile-explanation").textContent = state.profileExplanation || "";
   byId("add-input").disabled = byId("review-inputs").disabled = byId("save-inputs").disabled = !profileEditable;
-  byId("query-inputs").disabled = byId("import-preset").disabled = !profileEditable;
+  byId("query-inputs").disabled = !profileEditable;
   byId("save-custom-model").disabled = byId("resume-tests").disabled = !profileEditable;
   byId("restore-inputs").disabled = !state.canRestoreInputs;
   byId("import-inputs").disabled = !state.canImportPreviousInputs;

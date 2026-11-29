@@ -210,13 +210,16 @@ if (args.Contains("--web-main-smoke"))
                     typeof(MainForm).GetMethod("HandleWebCommand", flags)!.Invoke(form,
                         [new WebUiCommand(WebUiCommandKind.SwitchInput, Index: 0,
                             Generation: (int)typeof(MainForm).GetField("webStateGeneration", flags)!.GetValue(form)!)]);
+                    if (await view.CoreWebView2.ExecuteScriptAsync(
+                        "document.querySelector('[data-advanced-tab=\"development\"]') === null && document.getElementById('development') === null") != "true")
+                        throw new InvalidOperationException("Development settings remain visible in the web UI.");
                     string expectedVersion = JsonSerializer.Serialize(
                         $"Build version: {ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion)}");
                     string footerFits = await view.CoreWebView2.ExecuteScriptAsync($$"""
                         (() => {
                           document.getElementById('settings').click();
                           const footer = document.getElementById('settings-version');
-                          const fits = ['general', 'inputs', 'advanced', 'diagnostics', 'development'].every(tab => {
+                          const fits = ['general', 'inputs', 'advanced', 'diagnostics'].every(tab => {
                             showTab(tab);
                             const panel = [...document.querySelectorAll('.settings-panel')].find(item => !item.hidden);
                             const rect = footer.getBoundingClientRect();
@@ -270,6 +273,34 @@ if (args.Contains("--web-main-smoke"))
                     if ((await switchTask.WaitAsync(TimeSpan.FromSeconds(5))).Result != DialogResult.Cancel)
                         throw new InvalidOperationException("Hiding the main window did not cancel the pending switch.");
                     form.Show();
+                    typeof(MainForm).GetField("stale", flags)!.SetValue(form, false);
+                    var keepTask = (Task<(DialogResult Result, bool SuppressFuture)>)typeof(MainForm)
+                        .GetMethod("ConfirmSwitchedInputAsync", flags)!.Invoke(form, [monitor, 0, 5u, 15u])!;
+                    await WaitForDialog("switch-dialog");
+                    if (await view.CoreWebView2.ExecuteScriptAsync(
+                        "document.getElementById('suppression-label').textContent === \"Don't confirm again for this input\"") != "true")
+                        throw new InvalidOperationException("The post-switch prompt lacks its per-input checkbox.");
+                    typeof(MainForm).GetMethod("HandleWebCommand", flags)!.Invoke(form,
+                        [new WebUiCommand(WebUiCommandKind.ConfirmInput, RequestId: int.MaxValue, Accepted: true, Checked: false)]);
+                    if (keepTask.IsCompleted)
+                        throw new InvalidOperationException("A stale response accepted a post-switch prompt.");
+                    await view.CoreWebView2.ExecuteScriptAsync("document.getElementById('confirm-switch').click()");
+                    if ((await keepTask.WaitAsync(TimeSpan.FromSeconds(5))).Result != DialogResult.Yes)
+                        throw new InvalidOperationException("Post-switch confirmation did not keep the input.");
+                    var timeoutStarted = Stopwatch.StartNew();
+                    keepTask = (Task<(DialogResult Result, bool SuppressFuture)>)typeof(MainForm)
+                        .GetMethod("ConfirmSwitchedInputAsync", flags)!.Invoke(form, [monitor, 0, 5u, 15u])!;
+                    await WaitForDialog("switch-dialog");
+                    if ((await keepTask.WaitAsync(TimeSpan.FromSeconds(15))).Result == DialogResult.Yes ||
+                        timeoutStarted.Elapsed < TimeSpan.FromSeconds(9.5) || timeoutStarted.Elapsed > TimeSpan.FromSeconds(12))
+                        throw new InvalidOperationException("Post-switch confirmation did not expire after 10 seconds.");
+                    keepTask = (Task<(DialogResult Result, bool SuppressFuture)>)typeof(MainForm)
+                        .GetMethod("ConfirmSwitchedInputAsync", flags)!.Invoke(form, [monitor, 0, 5u, 15u])!;
+                    await WaitForDialog("switch-dialog");
+                    form.Hide();
+                    if ((await keepTask.WaitAsync(TimeSpan.FromSeconds(5))).Result == DialogResult.Yes)
+                        throw new InvalidOperationException("Hiding the window kept an unconfirmed input.");
+                    form.Show();
                     var update = new ReleaseUpdate(new Version(99, 0), new Uri("https://example.invalid/update"), "");
                     var updateTask = (Task<bool>)typeof(MainForm).GetMethod("ConfirmUpdateAsync", flags)!
                         .Invoke(form, [update])!;
@@ -288,7 +319,7 @@ if (args.Contains("--web-main-smoke"))
                     var libraryEntry = new MonitorModelEntry("Custom maker", "Custom model",
                         new MonitorProfile { Inputs = [new() { Id = "a", Name = "HDMI", Value = "5" }] });
                     var modelTask = (Task<MonitorModelEntry?>)typeof(MainForm).GetMethod("ShowWebModelDialogAsync", flags)!
-                        .Invoke(form, [new[] { libraryEntry }, null])!;
+                        .Invoke(form, [new[] { libraryEntry }, null, null, null])!;
                     await WaitForDialog("model-dialog");
                     typeof(MainForm).GetMethod("HandleWebCommand", flags)!.Invoke(form,
                         [new WebUiCommand(WebUiCommandKind.ChooseLibraryModel, Index: 0, RequestId: int.MaxValue)]);
@@ -303,7 +334,7 @@ if (args.Contains("--web-main-smoke"))
                     if (await modelTask.WaitAsync(TimeSpan.FromSeconds(5)) != libraryEntry)
                         throw new InvalidOperationException("The in-window model browser did not return the chosen model.");
                     modelTask = (Task<MonitorModelEntry?>)typeof(MainForm).GetMethod("ShowWebModelDialogAsync", flags)!
-                        .Invoke(form, [Array.Empty<MonitorModelEntry>(), libraryEntry.Profile])!;
+                        .Invoke(form, [Array.Empty<MonitorModelEntry>(), libraryEntry.Profile, null, null])!;
                     await WaitForDialog("model-dialog");
                     await view.CoreWebView2.ExecuteScriptAsync(
                         "document.getElementById('manufacturer-name').value='My maker';" +
@@ -414,8 +445,84 @@ if (args.Contains("--web-main-smoke"))
                     if (((MonitorProfile)typeof(MainForm).GetField("activeProfile", flags)!.GetValue(form)!).Source !=
                         InputConfigurationSource.BuiltInModel)
                         throw new InvalidOperationException("The selected Odyssey did not receive its built-in default.");
+                    typeof(MainForm).GetField("preferences", flags)!.SetValue(form, new Preferences());
+                    typeof(MainForm).GetField("defaultSetupPending", flags)!.SetValue(form, true);
+                    typeof(MainForm).GetMethod("PresentMonitorSetup", flags)!.Invoke(form, null);
+                    for (int attempt = 0; attempt < 100; attempt++)
+                    {
+                        if (await view.CoreWebView2.ExecuteScriptAsync(
+                            "!document.getElementById('model-settings').hidden && " +
+                            "document.getElementById('model-profile-status').textContent.includes('Recommended default:')") == "true")
+                            break;
+                        if (attempt == 99)
+                            throw new TimeoutException("First-time setup did not show the recommended model in the web interface.");
+                        await Task.Delay(50);
+                    }
+                    var recommendedCustom = new MonitorModelEntry("Dell", "U2723QE",
+                        MonitorModelLibrary.CopyManualMapping(libraryEntry.Profile));
+                    File.WriteAllText(Path.Combine(dataDirectory, MonitorModelLibrary.FileName),
+                        JsonSerializer.Serialize(new[] { recommendedCustom }));
+                    using var newDisplay = new NativeMonitor(0, "New display", "Dell U2723QE", @"\\?\DISPLAY#DELAAAA#new");
+                    using var declinedDisplay = new NativeMonitor(0, "Another type", "Dell U2723QE", @"\\?\DISPLAY#DELAAAB#new");
+                    fakeInventory.Monitors.AddRange([newDisplay, declinedDisplay]);
+                    monitorSelector.Items.AddRange([newDisplay, declinedDisplay]);
+                    var recommendationsTask = (Task)typeof(MainForm).GetMethod("PresentModelRecommendationsAsync", flags)!
+                        .Invoke(form, null)!;
+                    await WaitForDialog("model-dialog");
+                    if (await view.CoreWebView2.ExecuteScriptAsync(
+                        "document.getElementById('model-title').textContent === 'New display type' && " +
+                        "document.getElementById('confirm-model').textContent === 'Use recommended profile'") != "true")
+                        throw new InvalidOperationException("The new display type did not show a recommendation confirmation.");
+                    int firstRecommendationId = ((WebModelDialog)typeof(MainForm).GetField("webModelDialog", flags)!.GetValue(form)!).Id;
+                    await view.CoreWebView2.ExecuteScriptAsync("document.getElementById('confirm-model').click()");
+                    for (int attempt = 0; attempt < 100; attempt++)
+                    {
+                        if (typeof(MainForm).GetField("webModelDialog", flags)!.GetValue(form) is WebModelDialog next &&
+                            next.Id != firstRecommendationId &&
+                            await view.CoreWebView2.ExecuteScriptAsync(
+                                "modelDialogState && modelDialogState.id === " + next.Id) == "true")
+                            break;
+                        if (attempt == 99)
+                            throw new TimeoutException("A second new display type did not receive its own recommendation.");
+                        await Task.Delay(50);
+                    }
+                    await CancelDialog("model-dialog", "cancel-model");
+                    await recommendationsTask.WaitAsync(TimeSpan.FromSeconds(5));
+                    var decisions = MonitorModelLibrary.LoadChoices(Path.Combine(dataDirectory, MonitorModelLibrary.ChoicesFileName));
+                    if (decisions["DELAAAA"]?.Configured != true || decisions["DELAAAB"] is not null)
+                        throw new InvalidOperationException("The recommendation did not persist distinct acceptance and refusal.");
+                    using var interruptedDisplay = new NativeMonitor(0, "Interrupted", "Dell U2723QE", @"\\?\DISPLAY#DELAAAC#new");
+                    fakeInventory.Monitors.Add(interruptedDisplay);
+                    monitorSelector.Items.Add(interruptedDisplay);
+                    recommendationsTask = (Task)typeof(MainForm).GetMethod("PresentModelRecommendationsAsync", flags)!
+                        .Invoke(form, null)!;
+                    await WaitForDialog("model-dialog");
+                    int interruptedId = ((WebModelDialog)typeof(MainForm).GetField("webModelDialog", flags)!.GetValue(form)!).Id;
+                    form.Hide();
+                    await recommendationsTask.WaitAsync(TimeSpan.FromSeconds(5));
+                    if (MonitorModelLibrary.LoadChoices(Path.Combine(dataDirectory, MonitorModelLibrary.ChoicesFileName)).ContainsKey("DELAAAC"))
+                        throw new InvalidOperationException("Hiding the app recorded a refusal rather than leaving the recommendation pending.");
+                    form.Show();
+                    recommendationsTask = (Task)typeof(MainForm).GetMethod("PresentModelRecommendationsAsync", flags)!
+                        .Invoke(form, null)!;
+                    await WaitForDialog("model-dialog");
+                    typeof(MainForm).GetMethod("HandleWebCommand", flags)!.Invoke(form,
+                        [new WebUiCommand(WebUiCommandKind.ChooseLibraryModel, Index: 0, RequestId: interruptedId)]);
+                    if (recommendationsTask.IsCompleted)
+                        throw new InvalidOperationException("An interrupted recommendation's stale response accepted the new request.");
+                    await CancelDialog("model-dialog", "cancel-model");
+                    await recommendationsTask.WaitAsync(TimeSpan.FromSeconds(5));
+                    using var fallbackDisplay = new NativeMonitor(0, "Fallback", "Dell U2723QE", @"\\?\DISPLAY#DELAAAD#new");
+                    fakeInventory.Monitors.Add(fallbackDisplay);
+                    monitorSelector.Items.Add(fallbackDisplay);
+                    recommendationsTask = (Task)typeof(MainForm).GetMethod("PresentModelRecommendationsAsync", flags)!
+                        .Invoke(form, null)!;
+                    await WaitForDialog("model-dialog");
                     typeof(MainForm).GetMethod("RestoreNativeUi", flags)!.Invoke(form,
                         [new Microsoft.Web.WebView2.Core.WebView2RuntimeNotFoundException()]);
+                    await recommendationsTask.WaitAsync(TimeSpan.FromSeconds(5));
+                    if (MonitorModelLibrary.LoadChoices(Path.Combine(dataDirectory, MonitorModelLibrary.ChoicesFileName)).ContainsKey("DELAAAD"))
+                        throw new InvalidOperationException("A WebView failure was incorrectly recorded as a refused recommendation.");
                     var fallbackMessage = (Label)typeof(MainForm).GetField("errorStatus", flags)!.GetValue(form)!;
                     if (!(bool)typeof(MainForm).GetField("webInitializationFailed", flags)!.GetValue(form)! ||
                         !form.Controls.OfType<TableLayoutPanel>().Single().Visible ||
@@ -675,6 +782,29 @@ static void SelectManualInputs(Form settings)
 if (args.Contains("--daily-updates-only") || args.Contains("--layout-only"))
     goto UiTests;
 var modelCatalog = FixtureDatabase();
+var exactRecommendation = MonitorModelLibrary.Recommend(modelCatalog, @"\\?\DISPLAY#DEL2000#path",
+    "Different Windows name / DISPLAY1", []);
+Check(exactRecommendation is { TypeKey: "DEL2000", Model.Profile.DatabaseProfileId: "DEL2000" } &&
+    exactRecommendation.Reason.Contains("Exact Windows model ID"),
+    "Exact EDID identity outranks display-name similarity");
+var namedRecommendation = MonitorModelLibrary.Recommend(modelCatalog, @"\\?\DISPLAY#DELAAAA#path",
+    "Dell Example / DISPLAY2", []);
+Check(namedRecommendation is { TypeKey: "DELAAAA" } && namedRecommendation.Model.Manufacturer == "Dell",
+    "An unknown EDID product can be recommended by a normalized matching model name");
+var reusableModel = new MonitorModelEntry("Dell", "Custom U2723QE", new MonitorProfile
+{
+    Source = InputConfigurationSource.UserConfigured,
+    Inputs = [new() { Id = "hdmi", Name = "HDMI", Value = "17" }]
+});
+Check(MonitorModelLibrary.Recommend(null, @"\\?\DISPLAY#DELAAAA#path", "Dell UltraSharp U2723QE", [reusableModel])
+    is { Model.Custom: true }, "Manufacturer and a complete product identifier can match a custom model");
+Check(MonitorModelLibrary.Recommend(null, @"\\?\DISPLAY#SAMAAAA#path", "U2723QE", [reusableModel]) is null &&
+    MonitorModelLibrary.Recommend(null, @"\\?\DISPLAY#DELAAAA#path", "Dell U2723Q", [reusableModel]) is null &&
+    MonitorModelLibrary.Recommend(modelCatalog, null, "Unidentified monitor", [], false) is null,
+    "Do not guess across manufacturers, partial product identifiers, or generic names");
+Check(MonitorModelLibrary.TypeKey(null, "Dell U2723QE / DISPLAY1") ==
+    MonitorModelLibrary.TypeKey(null, "Dell U2723QE / DISPLAY7"),
+    "Display connection suffixes do not create different monitor types");
 var odysseyDefaults = DdcControlDatabase.AvailableProfiles(modelCatalog, @"\\?\DISPLAY#SAM773D#test");
 Check(odysseyDefaults is [{ Profile.Source: InputConfigurationSource.BuiltInModel }] &&
     odysseyDefaults[0].Profile.Inputs.Select(input => input.Value).SequenceEqual(["0x0F", "0x05", "0x06"]),
@@ -1391,6 +1521,77 @@ catch (InvalidOperationException)
     Check(monitor.Writes == 2 && monitor.Reads == 0, "No retry or success-shaped fallback on failure");
 }
 Check(Marshal.SizeOf<NativeMethods.PhysicalMonitor>() == IntPtr.Size + 256, "Native physical monitor layout");
+var rollbackMonitor = new ScriptedInputMonitor { CurrentValue = 15 };
+var rollbackWrites = new List<uint>();
+void SendRollbackInput(IMonitorConnection target, uint input)
+{
+    rollbackWrites.Add(input);
+    InputSwitch.Send(target, input);
+}
+bool SwitchAndConfirm(Func<uint, Task<bool>> confirm, bool requiresConfirmation = true,
+    Func<bool>? current = null) => InputSwitch.SendWithRollbackAsync(rollbackMonitor, 5, requiresConfirmation,
+        confirm, current ?? (() => true), target => target.ReadInput(), SendRollbackInput).GetAwaiter().GetResult();
+Check(SwitchAndConfirm(previous =>
+{
+    Check(previous == 15 && rollbackMonitor.CurrentValue == 5, "Confirmation follows the write and receives the original input");
+    return Task.FromResult(true);
+}) && rollbackWrites.SequenceEqual([5u]) && rollbackMonitor.Reads == 1,
+    "Confirmed switches send one command with one pre-switch read and no readback");
+rollbackMonitor.CurrentValue = 15;
+rollbackWrites.Clear();
+Check(!SwitchAndConfirm(_ => Task.FromResult(false)) && rollbackWrites.SequenceEqual([5u, 15u]) &&
+    rollbackMonitor.CurrentValue == 15, "Unconfirmed switches restore exactly the input read before switching");
+rollbackMonitor.CurrentValue = 15;
+rollbackWrites.Clear();
+try
+{
+    SwitchAndConfirm(_ => throw new InvalidOperationException("Prompt interrupted"));
+    Check(false, "Interrupted prompts fail explicitly");
+}
+catch (InvalidOperationException)
+{
+    Check(rollbackWrites.SequenceEqual([5u, 15u]), "A failed prompt restores the original input before reporting the error");
+}
+rollbackWrites.Clear();
+rollbackMonitor.ReadFailuresRemaining = 1;
+try
+{
+    SwitchAndConfirm(_ => Task.FromResult(true));
+    Check(false, "Previous-input read failure blocks switching");
+}
+catch (System.ComponentModel.Win32Exception)
+{
+    Check(rollbackWrites.Count == 0, "Never switch when the previous input cannot be read");
+}
+try
+{
+    SwitchAndConfirm(_ => Task.FromResult(true), current: () => false);
+    Check(false, "A stale monitor blocks switching");
+}
+catch (InvalidOperationException)
+{
+    Check(rollbackWrites.Count == 0, "A topology change during the previous-input read sends no command");
+}
+try
+{
+    SwitchAndConfirm(_ =>
+    {
+        rollbackMonitor.FailWrite = true;
+        return Task.FromResult(false);
+    });
+    Check(false, "Disconnected rollback must report failure");
+}
+catch (InvalidOperationException error)
+{
+    Check(rollbackWrites.SequenceEqual([5u, 15u]) && error.Message.Contains("Source control"),
+        "Failed rollback reports manual recovery without retrying or claiming restoration");
+}
+rollbackMonitor.FailWrite = false;
+rollbackWrites.Clear();
+int readsBeforeSkippedConfirmation = rollbackMonitor.Reads;
+Check(SwitchAndConfirm(_ => throw new InvalidOperationException("Opted-out input should not prompt"), requiresConfirmation: false) &&
+    rollbackWrites.SequenceEqual([5u]) && rollbackMonitor.Reads == readsBeforeSkippedConfirmation,
+    "Opted-out inputs switch once without a prompt or unnecessary input read");
 Check(Marshal.SizeOf<NativeMethods.MonitorInfo>() == 104, "Native MONITORINFOEXW layout");
 Check(Marshal.SizeOf<NativeMethods.DisplayDevice>() == 840, "Native DISPLAY_DEVICEW layout");
 Check(MonitorSelection.Choose([], "saved") == -1, "No selection when disconnected");
@@ -1865,14 +2066,16 @@ var layoutThread = new Thread(() =>
                 "Friendly validation errors preserve technical diagnostics without opening a hidden window");
         }
         string directSetupDirectory = Path.Combine(placementDirectory, "direct-setup");
-        using (var direct = new MainForm(startInTray: true, settingsDirectory: directSetupDirectory))
+        using (var direct = new MainForm(startInTray: true, settingsDirectory: directSetupDirectory,
+            showModelRecommendation: (_, _) => Task.FromResult<bool?>(true)))
         {
             var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
             typeof(MainForm).GetField("initializationQueued", flags)!.SetValue(direct, true);
             var directInventory = new MonitorInventory();
-            var detected = new NativeMonitor(0, "New display", "New display", "direct-monitor");
+            var detected = new NativeMonitor(0, "New display", "New display", @"\\?\DISPLAY#DEL2000#new");
             directInventory.Monitors.Add(detected);
             typeof(MainForm).GetField("inventory", flags)!.SetValue(direct, directInventory);
+            typeof(MainForm).GetField("modelDatabase", flags)!.SetValue(direct, FixtureDatabase());
             typeof(MainForm).GetField("defaultSetupPending", flags)!.SetValue(direct, true);
             typeof(MainForm).GetField("stale", flags)!.SetValue(direct, false);
             var list = (ComboBox)typeof(MainForm).GetField("monitors", flags)!.GetValue(direct)!;
@@ -1882,28 +2085,30 @@ var layoutThread = new Thread(() =>
             Check(!settings.Visible && !direct.Visible, "New-monitor setup never opens windows during tray-only startup");
             typeof(MainForm).GetMethod("ShowMainWindow", flags)!.Invoke(direct, null);
             var tabs = settings.Controls.OfType<TabControl>().Single();
-            Check(settings.Visible && tabs.SelectedIndex == 0 && list.SelectedItem == detected &&
+            var initialSections = tabs.TabPages[1].Controls.OfType<TabControl>().Single();
+            Check(settings.Visible && tabs.SelectedIndex == 1 &&
+                initialSections.SelectedTab == (TabPage)typeof(MainForm).GetField("modelProfilesTab", flags)!.GetValue(direct)! &&
+                ((Label)typeof(MainForm).GetField("modelProfileStatus", flags)!.GetValue(direct)!).Text.Contains("Recommended default:") &&
+                list.SelectedItem == detected &&
                 settings.Controls.OfType<ComboBox>().Single().SelectedItem == detected,
-                "First-time onboarding opens General only, without starting manual input setup");
+                "First-time onboarding presents the matched database recommendation without querying inputs");
             settings.Hide();
             typeof(MainForm).GetMethod("PresentMonitorSetup", flags)!.Invoke(direct, null);
             Check(!settings.Visible,
                 "An unfinished setup is not repeatedly reopened on every refresh within the same session");
             var advancedSections = tabs.TabPages[1].Controls.OfType<TabControl>().Single();
             TabPage FindSection(string text) => advancedSections.TabPages.Cast<TabPage>().Single(tab => tab.Text == text);
-            var development = FindSection("Development");
             var manual = FindSection("Manual inputs");
             var diagnostic = FindSection("Diagnostics");
-            Check(development.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<Label>()
-                    .Any(label => label.Text == "For development purposes only") &&
+            Check(advancedSections.TabPages.Cast<TabPage>().All(tab => tab.Text != "Development") &&
                 manual.Controls.OfType<TableLayoutPanel>().Single()
                     .Controls.OfType<TableLayoutPanel>().SelectMany(panel => panel.Controls.OfType<Button>())
                     .All(button => button.Text != "Use working Odyssey values"),
-                "The Odyssey preset is absent from Manual inputs and isolated under Development");
-            advancedSections.SelectedTab = development;
+                "Development is removed while Manual inputs remain available");
+            advancedSections.SelectedTab = manual;
             typeof(MainForm).GetMethod("ShowSettings", flags)!.Invoke(direct, [diagnostic]);
             Check(tabs.SelectedIndex == 1 && advancedSections.SelectedTab == diagnostic,
-                "Error details can open Diagnostics even after visiting Development");
+                "Error details can open Diagnostics after visiting Manual inputs");
             typeof(MainForm).GetMethod("ShowSettings", flags)!.Invoke(direct, [manual]);
             Check(settings.Visible && advancedSections.SelectedTab == manual,
                 "Reopening an already-visible Settings window changes sections without a duplicate-show exception");
@@ -1925,6 +2130,10 @@ var layoutThread = new Thread(() =>
             detectedInventory.Monitors.AddRange([supported, unmatched, g93sd]);
             Set("inventory", detectedInventory);
             Set("modelDatabase", FixtureDatabase());
+            Set("modelChoices", new Dictionary<string, MonitorProfile?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["DEL2000"] = FixtureDatabase().Match(modelIdentity)[0].Profile
+            });
             Set("databaseAttempted", true);
             Set("initializationQueued", true);
             Set("stale", false);
@@ -2026,6 +2235,23 @@ var layoutThread = new Thread(() =>
                 "Monitor and profile selection issue no DDC/CI reads or writes even with communication logging enabled");
             string preferencesPath = Path.Combine(catalogDirectory, "preferences.json");
             File.WriteAllText(preferencesPath, """{"SuppressSwitchConfirmation":true}""");
+            string choicesPath = Path.Combine(catalogDirectory, MonitorModelLibrary.ChoicesFileName);
+            File.WriteAllText(choicesPath, JsonSerializer.Serialize(new Dictionary<string, MonitorProfile?>
+            {
+                ["DEL2000"] = FixtureDatabase().Match(modelIdentity)[0].Profile,
+                ["DELAAAA"] = null
+            }));
+            var rememberedChoices = MonitorModelLibrary.LoadChoices(choicesPath);
+            Check(rememberedChoices["DEL2000"]?.CanSwitch == true && rememberedChoices.ContainsKey("DELAAAA") &&
+                rememberedChoices["DELAAAA"] is null,
+                "Accepted and declined display-type decisions round-trip independently of instance settings");
+            File.WriteAllText(choicesPath, """{"not-a-type":null}""");
+            Reject<InvalidOperationException>(() => MonitorModelLibrary.LoadChoices(choicesPath),
+                "Invalid type keys cannot suppress recommendation prompts");
+            File.WriteAllText(choicesPath, """{"DEL2000":{"Source":"Advertised","Inputs":[]}}""");
+            Reject<InvalidOperationException>(() => MonitorModelLibrary.LoadChoices(choicesPath),
+                "Unreviewed profiles cannot become remembered consent");
+            File.WriteAllText(choicesPath, JsonSerializer.Serialize(rememberedChoices));
             File.WriteAllText(Path.Combine(catalogDirectory, "ddccontrol-db-20261026.tar.gz"), "not user settings");
             string backup = Path.Combine(placementDirectory, "settings-backup.zip");
             SettingsBackup.Export(catalogDirectory, backup);
@@ -2034,12 +2260,267 @@ var layoutThread = new Thread(() =>
                 "An empty export fails without replacing a valid backup");
             using var exported = ZipFile.OpenRead(backup);
             Check(exported.Entries.Select(item => item.FullName).Order()
-                .SequenceEqual([MonitorModelLibrary.FileName, "monitor-profiles.json", "preferences.json"]) &&
+                .SequenceEqual(new[] { MonitorModelLibrary.FileName, MonitorModelLibrary.ChoicesFileName,
+                    "monitor-profiles.json", "preferences.json" }.Order()) &&
                 exported.Entries.All(item =>
                 {
                     using var reader = new StreamReader(item.Open());
                     return reader.ReadToEnd() == File.ReadAllText(Path.Combine(catalogDirectory, item.FullName));
                 }), "Backup copies saved settings exactly without including the downloaded database or test data");
+        }
+        int modelPrompts = 0;
+        string recommendationDirectory = Path.Combine(placementDirectory, "first-model-type");
+        using (var recommendations = new MainForm(startInTray: true, settingsDirectory: recommendationDirectory,
+            queryInputs: (_, _, _) => throw new InvalidOperationException("Recommendations must not query inputs."),
+            showModelRecommendation: (_, recommendation) =>
+            {
+                modelPrompts++;
+                return Task.FromResult<bool?>(recommendation.TypeKey == "DEL2000");
+            }))
+        {
+            object Field(string name) => typeof(MainForm).GetField(name, catalogFlags)!.GetValue(recommendations)!;
+            void Set(string name, object value) => typeof(MainForm).GetField(name, catalogFlags)!.SetValue(recommendations, value);
+            var detected = new MonitorInventory();
+            detected.Monitors.AddRange([
+                new NativeMonitor(0, "Matched", "Dell Example", @"\\?\DISPLAY#DEL2000#first"),
+                new NativeMonitor(0, "Named", "Dell Example", @"\\?\DISPLAY#DELAAAA#named"),
+                new NativeMonitor(0, "Same type", "Dell Example", @"\\?\DISPLAY#DEL2000#second"),
+                new NativeMonitor(0, "Known Samsung", "Odyssey G93SD", @"\\?\DISPLAY#SAM773D#samsung")
+            ]);
+            Set("inventory", detected);
+            Set("modelDatabase", FixtureDatabase());
+            Set("initializationQueued", true);
+            Set("stale", false);
+            var selector = (ComboBox)Field("monitors");
+            selector.Items.AddRange(detected.Monitors.Cast<object>().ToArray());
+            selector.SelectedIndex = 2;
+            Check(((Button[])Field("switches")).Length == 0,
+                "A new display type has no enabled database mapping before consent");
+            ((Task)typeof(MainForm).GetMethod("PresentModelRecommendationsAsync", catalogFlags)!.Invoke(recommendations, null)!)
+                .GetAwaiter().GetResult();
+            Check(modelPrompts == 0, "First-type recommendations remain deferred during tray-only startup");
+            typeof(MainForm).GetMethod("ShowMainWindow", catalogFlags)!.Invoke(recommendations, null);
+            Check(modelPrompts == 2 && selector.SelectedIndex == 2 &&
+                ((MonitorProfile)Field("activeProfile")).DatabaseProfileId == "DEL2000",
+                "Opening the app prompts once per new type and applies consent to the selected instance without changing selection");
+            selector.SelectedIndex = 1;
+            Check(((Button[])Field("switches")).Length == 0, "Declining a recommendation leaves custom or manual selection available");
+            selector.SelectedIndex = 2;
+            Check(((MonitorProfile)Field("activeProfile")).DatabaseProfileId == "DEL2000",
+                "A second instance of the accepted type reuses its chosen mapping");
+            selector.SelectedIndex = 3;
+            Check(((MonitorProfile)Field("activeProfile")).Source == InputConfigurationSource.BuiltInModel,
+                "The already registered Samsung manual model remains intact");
+            ((Task)typeof(MainForm).GetMethod("PresentModelRecommendationsAsync", catalogFlags)!.Invoke(recommendations, null)!)
+                .GetAwaiter().GetResult();
+            var choices = MonitorModelLibrary.LoadChoices(Path.Combine(recommendationDirectory, MonitorModelLibrary.ChoicesFileName));
+            Check(modelPrompts == 2 && choices["DEL2000"]?.CanSwitch == true && choices["DELAAAA"] is null,
+                "Both consent and refusal are persisted, so reconnecting does not repeat the first-type prompt");
+        }
+        using (var returningType = new MainForm(startInTray: true, settingsDirectory: recommendationDirectory,
+            showModelRecommendation: (_, _) => throw new InvalidOperationException("An accepted type must not prompt again.")))
+        {
+            void Set(string name, object value) => typeof(MainForm).GetField(name, catalogFlags)!.SetValue(returningType, value);
+            var detected = new MonitorInventory();
+            detected.Monitors.Add(new NativeMonitor(0, "Returning type", "Dell Example", @"\\?\DISPLAY#DEL2000#third"));
+            Set("inventory", detected);
+            Set("initializationQueued", true);
+            Set("stale", false);
+            Set("modelChoices", MonitorModelLibrary.LoadChoices(Path.Combine(recommendationDirectory, MonitorModelLibrary.ChoicesFileName)));
+            var selector = (ComboBox)typeof(MainForm).GetField("monitors", catalogFlags)!.GetValue(returningType)!;
+            selector.Items.Add(detected.Monitors[0]);
+            selector.SelectedIndex = 0;
+            typeof(MainForm).GetMethod("ShowMainWindow", catalogFlags)!.Invoke(returningType, null);
+            Check(((MonitorProfile)typeof(MainForm).GetField("activeProfile", catalogFlags)!.GetValue(returningType)!)
+                .DatabaseProfileId == "DEL2000", "Accepted type choices survive restart and work without the downloaded database");
+        }
+        string failedChoiceDirectory = Path.Combine(placementDirectory, "unwritable-model-choice");
+        Directory.CreateDirectory(Path.Combine(failedChoiceDirectory, MonitorModelLibrary.ChoicesFileName));
+        using (var failedChoice = new MainForm(startInTray: true, settingsDirectory: failedChoiceDirectory,
+            showModelRecommendation: (_, _) => Task.FromResult<bool?>(true)))
+        {
+            void Set(string name, object value) => typeof(MainForm).GetField(name, catalogFlags)!.SetValue(failedChoice, value);
+            var detected = new MonitorInventory();
+            detected.Monitors.Add(new NativeMonitor(0, "Cannot save", "Dell Example", @"\\?\DISPLAY#DEL2000#failed"));
+            Set("inventory", detected);
+            Set("initializationQueued", true);
+            Set("stale", false);
+            Set("modelDatabase", FixtureDatabase());
+            var selector = (ComboBox)typeof(MainForm).GetField("monitors", catalogFlags)!.GetValue(failedChoice)!;
+            selector.Items.Add(detected.Monitors[0]);
+            selector.SelectedIndex = 0;
+            typeof(MainForm).GetMethod("ShowMainWindow", catalogFlags)!.Invoke(failedChoice, null);
+            Check(!(bool)typeof(MainForm).GetField("modelChoicesStoreAvailable", catalogFlags)!.GetValue(failedChoice)! &&
+                ((Label)typeof(MainForm).GetField("errorStatus", catalogFlags)!.GetValue(failedChoice)!).Text.Length > 0 &&
+                ((Button[])typeof(MainForm).GetField("switches", catalogFlags)!.GetValue(failedChoice)!).Length == 0,
+                "Failed choice persistence reports an error and never enables an unsaved accepted mapping");
+        }
+        bool failSwitch = false;
+        bool pauseSwitch = false;
+        using var switchStarted = new ManualResetEventSlim();
+        using var continueSwitch = new ManualResetEventSlim();
+        var attemptedInputs = new List<uint>();
+        using (var switching = new MainForm(startInTray: true, settingsDirectory: Path.Combine(placementDirectory, "switch-without-scan"),
+            sendInput: (_, value) =>
+            {
+                attemptedInputs.Add(value);
+                if (pauseSwitch)
+                {
+                    switchStarted.Set();
+                    if (!continueSwitch.Wait(TimeSpan.FromSeconds(5)))
+                        throw new TimeoutException("Timed out waiting to finish the fake switch.");
+                }
+                if (failSwitch)
+                    throw new System.ComponentModel.Win32Exception(31, "Simulated disconnected display");
+            }))
+        {
+            object Field(string name) => typeof(MainForm).GetField(name, catalogFlags)!.GetValue(switching)!;
+            void Set(string name, object value) => typeof(MainForm).GetField(name, catalogFlags)!.SetValue(switching, value);
+            var switchingInventory = new MonitorInventory();
+            var display = new NativeMonitor(0, "Display", "Display", modelIdentity);
+            switchingInventory.Monitors.Add(display);
+            Set("inventory", switchingInventory);
+            Set("modelDatabase", FixtureDatabase());
+            Set("preferences", new Preferences
+            {
+                SuppressSwitchConfirmation = true,
+                ConfirmedInputs = new() { [modelIdentity] = [0x1111] }
+            });
+            Set("modelChoices", new Dictionary<string, MonitorProfile?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["DEL2000"] = FixtureDatabase().Match(modelIdentity)[0].Profile
+            });
+            Set("stale", false);
+            var selector = (ComboBox)Field("monitors");
+            selector.Items.Add(display);
+            selector.SelectedIndex = 0;
+            void SwitchOnce()
+            {
+                var task = (Task)typeof(MainForm).GetMethod("SwitchAsync", catalogFlags)!.Invoke(switching, [0])!;
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (!task.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(1);
+                }
+                Check(task.IsCompleted, "Fake input switch completes");
+                task.GetAwaiter().GetResult();
+            }
+            SwitchOnce();
+            Check(attemptedInputs.Count == 1 && !(bool)Field("refreshPending") && !(bool)Field("stale"),
+                "A successful switch does not start automatic display discovery or invalidate the selection");
+            failSwitch = true;
+            SwitchOnce();
+            Check(attemptedInputs.Count == 2 && !(bool)Field("refreshPending") && (bool)Field("stale") &&
+                ((Label)Field("status")).Text.Contains("Refresh displays") && !((Button[])Field("switches"))[0].Enabled,
+                "A failed switch requires an explicit refresh rather than automatically scanning or retrying");
+            failSwitch = false;
+            pauseSwitch = true;
+            Set("stale", false);
+            typeof(MainForm).GetMethod("UpdateControls", catalogFlags)!.Invoke(switching, null);
+            var pendingSwitch = (Task)typeof(MainForm).GetMethod("SwitchAsync", catalogFlags)!.Invoke(switching, [0])!;
+            Check(switchStarted.Wait(TimeSpan.FromSeconds(5)), "Fake switch started before the display change");
+            typeof(MainForm).GetMethod("QueueRefresh", catalogFlags)!.Invoke(switching, ["Display changed during switch"]);
+            ((System.Windows.Forms.Timer)Field("refreshTimer")).Stop();
+            continueSwitch.Set();
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!pendingSwitch.IsCompleted && DateTime.UtcNow < deadline)
+            {
+                Application.DoEvents();
+                Thread.Sleep(1);
+            }
+            Check(pendingSwitch.IsCompleted, "Switch completes after a display change");
+            pendingSwitch.GetAwaiter().GetResult();
+            ((System.Windows.Forms.Timer)Field("refreshTimer")).Stop();
+            Check(attemptedInputs.Count == 3 && (bool)Field("refreshPending") && (bool)Field("stale"),
+                "A real display change still queues detection after the active switch completes");
+        }
+        int confirmationPrompts = 0, previousInputReads = 0;
+        var confirmedWrites = new List<uint>();
+        bool keepInput = true;
+        string confirmedDirectory = Path.Combine(placementDirectory, "per-input-confirmation");
+        using (var confirmedSwitch = new MainForm(startInTray: true, settingsDirectory: confirmedDirectory,
+            readInput: _ => { previousInputReads++; return 15; },
+            sendInput: (_, input) => confirmedWrites.Add(input),
+            confirmSwitchedInput: (_, _, _, _) =>
+            {
+                confirmationPrompts++;
+                return Task.FromResult((keepInput ? DialogResult.Yes : DialogResult.Cancel, true));
+            }))
+        {
+            object Field(string name) => typeof(MainForm).GetField(name, catalogFlags)!.GetValue(confirmedSwitch)!;
+            void Set(string name, object value) => typeof(MainForm).GetField(name, catalogFlags)!.SetValue(confirmedSwitch, value);
+            var detected = new MonitorInventory();
+            var display = new NativeMonitor(0, "Display", "Display", modelIdentity);
+            detected.Monitors.Add(display);
+            Set("inventory", detected);
+            Set("initializationQueued", true);
+            Set("stale", false);
+            Set("preferences", new Preferences { SuppressSwitchConfirmation = true, MonitorSetupCompleted = true });
+            Set("modelChoices", new Dictionary<string, MonitorProfile?> { ["DEL2000"] = FixtureDatabase().Match(modelIdentity)[0].Profile });
+            var selector = (ComboBox)Field("monitors");
+            selector.Items.Add(display);
+            selector.SelectedIndex = 0;
+            void Switch(int index)
+            {
+                var task = (Task)typeof(MainForm).GetMethod("SwitchAsync", catalogFlags)!.Invoke(confirmedSwitch, [index])!;
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (!task.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(1);
+                }
+                Check(task.IsCompleted, "Post-switch confirmation completes without live monitor calls");
+                task.GetAwaiter().GetResult();
+            }
+            Switch(0);
+            var saved = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(Path.Combine(confirmedDirectory, "preferences.json")))!;
+            Check(confirmedSwitch.Visible && confirmationPrompts == 1 && previousInputReads == 1 &&
+                confirmedWrites.SequenceEqual([0x1111u]) && saved.IsInputConfirmed(modelIdentity, 0x1111) &&
+                !saved.IsInputConfirmed(modelIdentity, 18) && !saved.IsInputConfirmed("other-display", 0x1111),
+                "Tray switching opens the prompt and persists opt-out only for the confirmed monitor/input");
+            ((Preferences)Field("preferences")).SuppressSwitchConfirmation = false;
+            Switch(0);
+            Check(confirmationPrompts == 1 && previousInputReads == 1 && confirmedWrites.Count == 2,
+                "Per-input opt-out skips both prompts and previous-input reads even with pre-switch warnings enabled");
+            ((Preferences)Field("preferences")).SuppressSwitchConfirmation = true;
+            keepInput = false;
+            Switch(1);
+            Check(confirmationPrompts == 2 && confirmedWrites.TakeLast(2).SequenceEqual([18u, 15u]) &&
+                !((Preferences)Field("preferences")).IsInputConfirmed(modelIdentity, 18),
+                "A canceled input is restored and its checked opt-out is never saved");
+            typeof(MainForm).GetMethod("SaveDefault", catalogFlags)!.Invoke(confirmedSwitch, [false]);
+            typeof(MainForm).GetMethod("LoadPreferences", catalogFlags)!.Invoke(confirmedSwitch, null);
+            Check(((Preferences)Field("preferences")).IsInputConfirmed(modelIdentity.ToLowerInvariant(), 0x1111),
+                "Per-input choices survive unrelated preference saves and reload with case-insensitive monitor identity");
+            confirmedSwitch.Hide();
+        }
+        using (var nativeConfirmation = new MainForm(startInTray: true,
+            settingsDirectory: Path.Combine(placementDirectory, "native-switch-confirmation")))
+        using (var display = new NativeMonitor(0, "Test display", "Test display", "test"))
+        {
+            typeof(MainForm).GetField("initializationQueued", catalogFlags)!.SetValue(nativeConfirmation, true);
+            typeof(MainForm).GetField("stale", catalogFlags)!.SetValue(nativeConfirmation, false);
+            typeof(MainForm).GetMethod("ShowMainWindow", catalogFlags)!.Invoke(nativeConfirmation, null);
+            var elapsed = Stopwatch.StartNew();
+            var confirmation = (Task<(DialogResult Result, bool SuppressFuture)>)typeof(MainForm)
+                .GetMethod("ConfirmSwitchedInputAsync", catalogFlags)!.Invoke(nativeConfirmation, [display, 0, 5u, 15u])!;
+            Check(confirmation.GetAwaiter().GetResult().Result == DialogResult.Cancel &&
+                elapsed.Elapsed >= TimeSpan.FromSeconds(9.5) && elapsed.Elapsed < TimeSpan.FromSeconds(12),
+                "Native fallback expires its post-switch confirmation after 10 seconds without monitor API calls");
+            using var cancel = new System.Windows.Forms.Timer { Interval = 100 };
+            cancel.Tick += (_, _) =>
+            {
+                cancel.Stop();
+                typeof(MainForm).GetMethod("CancelWebConfirmation", catalogFlags)!.Invoke(nativeConfirmation, null);
+            };
+            cancel.Start();
+            elapsed.Restart();
+            confirmation = (Task<(DialogResult Result, bool SuppressFuture)>)typeof(MainForm)
+                .GetMethod("ConfirmSwitchedInputAsync", catalogFlags)!.Invoke(nativeConfirmation, [display, 0, 5u, 15u])!;
+            Check(confirmation.GetAwaiter().GetResult().Result == DialogResult.Cancel && elapsed.Elapsed < TimeSpan.FromSeconds(2),
+                "Native post-switch prompts close promptly on cancellation instead of keeping an unconfirmed input");
+            nativeConfirmation.Hide();
         }
         int automaticQueries = 0, automaticDialogs = 0;
         string automaticDirectory = Path.Combine(placementDirectory, "automatic-input-setup");
@@ -2639,8 +3120,8 @@ var layoutThread = new Thread(() =>
             "General groups startup, confirmation, default-monitor actions, and settings backup");
         var technicalTabs = settingsTabs.TabPages[1].Controls.OfType<TabControl>().Single();
         Check(technicalTabs.TabPages.Cast<TabPage>().Select(tab => tab.Text)
-            .SequenceEqual(["Model profiles", "Manual inputs", "Diagnostics", "Development"]),
-            "Advanced groups model profiles, manual inputs, diagnostics and the development-only preset");
+            .SequenceEqual(["Model profiles", "Manual inputs", "Diagnostics"]),
+            "Advanced groups model profiles, manual inputs and diagnostics without Development");
         var namesPage = technicalTabs.TabPages[1];
         var diagnosticsPage = technicalTabs.TabPages[2];
         IEnumerable<Control> Descendants(Control parent) =>

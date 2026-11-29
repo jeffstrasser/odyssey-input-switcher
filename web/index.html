@@ -34,7 +34,6 @@
         <button data-advanced-tab="advanced" aria-pressed="true">Model profiles</button>
         <button data-advanced-tab="inputs" aria-pressed="false">Manual inputs</button>
         <button data-advanced-tab="diagnostics" aria-pressed="false">Diagnostics</button>
-        <button data-advanced-tab="development" aria-pressed="false">Development</button>
       </nav>
       <section id="general" class="settings-panel">
         <h2>General</h2>
@@ -78,11 +77,6 @@
         <button id="save-inputs">Save monitor inputs</button>
         <button id="save-custom-model">Save as custom model...</button>
       </section>
-      <section id="development" class="settings-panel" hidden>
-        <h2>For development purposes only</h2>
-        <button id="import-preset">Use Odyssey preset</button>
-        <p>Owner-tested Odyssey values only. Review and save in Manual inputs before use on another display.</p>
-      </section>
       <section id="advanced" class="settings-panel" hidden>
         <h2>Diagnostics</h2>
         <p id="diagnostic-summary"></p>
@@ -102,7 +96,7 @@
   <dialog id="switch-dialog" aria-labelledby="switch-title" aria-describedby="switch-warning">
     <h2 id="switch-title"></h2>
     <p id="switch-warning"></p>
-    <label class="setting-row"><span>Do not show me this again</span><input id="suppress-confirmation" type="checkbox"></label>
+    <label class="setting-row"><span id="suppression-label">Do not show me this again</span><input id="suppress-confirmation" type="checkbox"></label>
     <div class="actions"><button id="cancel-switch" autofocus>Cancel</button><button id="confirm-switch">Switch</button></div>
   </dialog>
   <dialog id="update-dialog" aria-labelledby="update-title" aria-describedby="update-description">

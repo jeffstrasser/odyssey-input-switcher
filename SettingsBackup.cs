@@ -6,7 +6,7 @@ internal static class SettingsBackup
 {
     private static readonly string[] FileNames =
     [
-        "monitor-profiles.json", MonitorModelLibrary.FileName, "preferences.json", "window-position.json",
+        "monitor-profiles.json", MonitorModelLibrary.FileName, MonitorModelLibrary.ChoicesFileName, "preferences.json", "window-position.json",
         "inputs.json", "input-names.json", "input-visibility.json"
     ];
 
