@@ -48,4 +48,5 @@ h1 { font-size: .95rem; margin: 24px 0 12px; }
 #empty, #error { font-size: .9rem; }
 #error { color: #982c29; }
 footer { margin-top: 20px; font-size: .85rem; }
+#settings-version { color: #536982; font-size: .8rem; }
 @media (forced-colors: active) { .display, .card, button, select { border: 1px solid ButtonText; } }

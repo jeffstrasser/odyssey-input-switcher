@@ -29,6 +29,11 @@ internal sealed class MainForm : Form
     {
         Dock = DockStyle.Fill, Padding = new Point(14, 7), AccessibleName = "Settings sections"
     };
+    private readonly Label settingsVersion = new()
+    {
+        AutoSize = true, Dock = DockStyle.Bottom, Padding = new Padding(12, 6, 12, 6),
+        ForeColor = Color.FromArgb(90, 103, 122), AccessibleName = "Build version"
+    };
     private readonly ToolTip buttonHelp = new() { AutoPopDelay = 15000 };
     private bool settingsReady;
     private bool sizingSettings;
@@ -1477,7 +1482,9 @@ internal sealed class MainForm : Form
         advancedTabs.TabPages.Add(developmentTab);
         advancedTab.Controls.Add(advancedTabs);
         settingsTabs.TabPages.Add(advancedTab);
+        settingsVersion.Text = $"Build version: {ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion)}";
         advanced.Controls.Add(settingsTabs);
+        advanced.Controls.Add(settingsVersion);
         advanced.Controls.Add(settingsMonitorChoice);
         settingsMonitorChoice.SelectedIndexChanged += (_, _) =>
         {
@@ -1516,8 +1523,12 @@ internal sealed class MainForm : Form
                 workingArea.Width - frameWidth);
             if (advanced.ClientSize.Width != width)
                 advanced.ClientSize = new Size(width, advanced.ClientSize.Height);
+            float footerFontSize = advanced.Font.Size * 8 / 9;
+            if (settingsVersion.Font.Size != footerFontSize ||
+                settingsVersion.Font.FontFamily.Name != advanced.Font.FontFamily.Name)
+                settingsVersion.Font = new Font(advanced.Font.FontFamily, footerFontSize);
             advanced.PerformLayout();
-            int selectorHeight = settingsMonitorChoice.Height;
+            int selectorHeight = settingsMonitorChoice.Height + settingsVersion.Height;
             int height = SettingsContentHeight(settingsTabs) + selectorHeight;
             int availableHeight = workingArea.Height - frameHeight;
             if (height > availableHeight)

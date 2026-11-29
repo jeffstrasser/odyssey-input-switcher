@@ -73,6 +73,8 @@ New releases use whole-number versions: **2, 3, 4, ...**, with tags `v2`, `v3`, 
 
 **General** contains startup, switch confirmation, and default monitor preferences. **Advanced** contains **Model profiles**, **Manual inputs**, **Diagnostics**, and **Development**. Startup and confirmation changes save immediately. Choose **Save monitor inputs** under **Manual inputs** to apply and persist all input edits together.
 
+A small build-version footer at the bottom of every Settings tab shows the running application's version.
+
 ### Model profiles
 
 The app looks up the exact EDID model ID from a uniquely identified Windows monitor. It uses explicit input-source mappings from the [ddccontrol-db 20261026 release](https://github.com/ddccontrol/ddccontrol-db/releases/tag/20261026), not generic port guesses or values from a capabilities string. These community mappings are not verified on your display. The app downloads and verifies the same public archive for everyone, without sending your monitor model or identity, and caches it locally for offline use.
