@@ -1021,6 +1021,10 @@ var layoutThread = new Thread(() =>
         Check(advanced.FormBorderStyle == FormBorderStyle.FixedSingle && !advanced.MaximizeBox,
             "Advanced window cannot be manually resized or maximized");
         var settingsTabs = advanced.Controls.OfType<TabControl>().Single();
+        var settingsVersion = advanced.Controls.OfType<Label>().Single();
+        Check(settingsVersion.Text ==
+            $"Build version: {ReleaseUpdater.FormatVersion(ReleaseUpdater.CurrentVersion)}",
+            "Settings footer displays the running assembly version");
         Check(settingsTabs.TabPages.Cast<TabPage>().Select(tab => tab.Text)
             .SequenceEqual(["General", "Inputs", "Advanced"]),
             "Settings separates everyday preferences, input presentation, and technical settings");
@@ -1226,6 +1230,7 @@ var layoutThread = new Thread(() =>
         typeof(MainForm).GetMethod("SetStatus",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(main, [""]);
         main.Show();
+        advanced.Show(main);
         foreach (float size in new[] { 10f, 16f, 24f, 10f })
         {
             using var font = new System.Drawing.Font("Segoe UI", size);
@@ -1276,6 +1281,12 @@ var layoutThread = new Thread(() =>
                     page.PerformLayout();
                     typeof(MainForm).GetMethod("SizeSettingsWindow",
                         System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(main, null);
+                    Check(settingsVersion.Visible && settingsVersion.Font.Size < advanced.Font.Size &&
+                        settingsVersion.Height >= settingsVersion.GetPreferredSize(
+                            new System.Drawing.Size(settingsVersion.Width, 0)).Height &&
+                        settingsVersion.Bottom == advanced.ClientSize.Height &&
+                        settingsTabs.Bottom <= settingsVersion.Top,
+                        $"Build version remains readable below every settings tab at {size}pt");
                     var panel = page.Controls.OfType<TableLayoutPanel>().Single();
                     panel.PerformLayout();
                     foreach (var actions in panel.Controls.OfType<TableLayoutPanel>())
