@@ -206,8 +206,9 @@ internal sealed class DdcControlDatabase(Dictionary<string, XElement> models, XE
         return null;
     }
 
-    private static string FamilyName(XElement model) =>
-        ConnectorSuffix.Replace((string?)model.Attribute("name") ?? "", "").Trim();
+    internal static string ModelName(string name) => ConnectorSuffix.Replace(name, "").Trim();
+
+    private static string FamilyName(XElement model) => ModelName((string?)model.Attribute("name") ?? "");
 
     private static string? ValidName(string? name, int maximum = InputDisplayNames.MaximumLength)
     {

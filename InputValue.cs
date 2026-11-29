@@ -101,6 +101,50 @@ internal interface IMonitorConnection : IDisposable
 
 internal static class InputSwitch
 {
+    internal static readonly TimeSpan ConfirmationTimeout = TimeSpan.FromSeconds(10);
+
+    internal static async Task<bool> SendWithRollbackAsync(IMonitorConnection monitor, uint value,
+        bool requiresConfirmation, Func<uint, Task<bool>> confirm, Func<bool> current,
+        Func<IMonitorConnection, uint> read, Action<IMonitorConnection, uint> send)
+    {
+        uint previous = 0;
+        if (requiresConfirmation)
+        {
+            previous = await Task.Run(() => read(monitor));
+            if (previous > ushort.MaxValue)
+                throw new InvalidOperationException("The previous input is invalid. No switch command was sent.");
+        }
+        if (!current())
+            throw new InvalidOperationException("The monitor connection changed. No switch command was sent.");
+        await Task.Run(() =>
+        {
+            if (!current())
+                throw new InvalidOperationException("The monitor connection changed. No switch command was sent.");
+            send(monitor, value);
+        });
+        if (!requiresConfirmation)
+            return true;
+        bool kept = false;
+        try
+        {
+            kept = await confirm(previous);
+            return kept;
+        }
+        finally
+        {
+            if (!kept)
+            {
+                try { await Task.Run(() => send(monitor, previous)); }
+                catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
+                {
+                    throw new InvalidOperationException(
+                        $"Could not restore input 0x{previous:X4}. The DDC/CI connection may be unavailable. " +
+                        "Use the monitor's physical Source control to return to the previous input.", error);
+                }
+            }
+        }
+    }
+
     internal static void Send(IMonitorConnection? monitor, uint value)
     {
         if (monitor is null)

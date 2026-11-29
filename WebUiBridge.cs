@@ -7,7 +7,7 @@ internal enum WebUiCommandKind
     Ready, Refresh, SelectMonitor, SwitchInput,
     SetStartup, SetConfirmation, SetLogging, SaveDefault, ClearDefault,
     ReadDiagnostics, CheckUpdates, OpenLogFolder, Exit, DismissError, SaveInputs, ConfirmInput,
-    QueryInputs, RestoreInputs, ImportPreviousInputs, ImportPresetInputs, ConfirmUpdate,
+    QueryInputs, RestoreInputs, ImportPreviousInputs, ConfirmUpdate,
     StartInputTests, ResumeInputTests, SendInputTest, ObserveInputTest, ApplyInputTests, StopInputTests,
     ExportSettings, BrowseModels, ApplyModelProfile, RetryModelDatabase, SaveCustomModel, SkipInputTest,
     ChooseLibraryModel, NameLibraryModel, CancelModelDialog
@@ -63,7 +63,6 @@ internal static class WebUiBridge
                 "queryInputs" => WebUiCommandKind.QueryInputs,
                 "restoreInputs" => WebUiCommandKind.RestoreInputs,
                 "importPreviousInputs" => WebUiCommandKind.ImportPreviousInputs,
-                "importPresetInputs" => WebUiCommandKind.ImportPresetInputs,
                 "startInputTests" => WebUiCommandKind.StartInputTests,
                 "resumeInputTests" => WebUiCommandKind.ResumeInputTests,
                 "sendInputTest" => WebUiCommandKind.SendInputTest,

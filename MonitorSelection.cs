@@ -28,4 +28,8 @@ internal sealed class Preferences
     public bool SuppressSwitchConfirmation { get; set; }
     public bool MonitorSetupCompleted { get; set; }
     public bool DetailedMonitorLogging { get; set; }
+    public Dictionary<string, List<uint>> ConfirmedInputs { get; set; } = new();
+
+    internal bool IsInputConfirmed(string? identity, uint value) => identity is not null &&
+        ConfirmedInputs.TryGetValue(identity, out var values) && values.Contains(value);
 }
