@@ -27,6 +27,12 @@ internal static class Program
                 else
                     throw new ArgumentException("Unrecognized application arguments.");
             }
+            catch (OperationCanceledException) when (args[0] == "--apply-update")
+            {
+                MessageBox.Show("The update was canceled. Close the app and try again when you're ready.",
+                    MainForm.AppName + " update canceled", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             catch (Exception error)
             {
                 System.Diagnostics.Trace.TraceError("Update startup failed: {0}", error);

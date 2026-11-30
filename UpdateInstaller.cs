@@ -35,15 +35,43 @@ internal static class UpdateInstaller
         }
     }
 
+    internal static void WaitForParentExit(int processId, string target, TimeSpan timeout,
+        Func<bool> confirmForceClose)
+    {
+        Process process;
+        try { process = Process.GetProcessById(processId); }
+        catch (ArgumentException) { return; }
+        using (process)
+        {
+            if (process.WaitForExit((int)timeout.TotalMilliseconds))
+                return;
+            string processPath = process.MainModule?.FileName
+                ?? throw new InvalidOperationException("The update process path could not be verified.");
+            if (!string.Equals(Path.GetFullPath(processPath), Path.GetFullPath(target),
+                StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The running process does not match the application being updated.");
+            if (!confirmForceClose())
+                throw new OperationCanceledException("The update was canceled because the app is still running.");
+            if (!process.HasExited)
+                process.Kill();
+            if (!process.WaitForExit(5000))
+                throw new TimeoutException("The app could not be closed for the update.");
+        }
+    }
+
     internal static void Apply(int parentId, string target, string directory)
     {
         ValidateDirectory(directory);
         if (!Path.IsPathFullyQualified(target) ||
             !Path.GetExtension(target).Equals(".exe", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Invalid application executable path.");
-        WaitForExit(parentId);
+        WaitForParentExit(parentId, target, TimeSpan.FromMinutes(2), () =>
+            MessageBox.Show("The app is still running and must close before it can be updated. " +
+                "It hasn't exited after two minutes. Force-close it now? Any unsaved work will be lost.",
+                MainForm.AppName + " update", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) == DialogResult.Yes);
         File.Delete(Path.Combine(directory, "ready"));
-        string backup = target + ".update-backup";
+        string backup = target + ".update-backup." + Path.GetFileName(Path.GetFullPath(directory));
         ReplaceExecutable(Path.Combine(directory, "payload.exe"), target, backup);
         Process? process = null;
         try
