@@ -7,6 +7,12 @@ using System.Text;
 using System.Text.Json;
 using ConnectedDisplayInputSelector;
 
+if (args.Length == 1 && args[0] == "--update-wait-test")
+{
+    Thread.Sleep(TimeSpan.FromMinutes(5));
+    return;
+}
+
 void DeleteWebViewDataDirectory(string path)
 {
     for (int attempt = 0; Directory.Exists(path); attempt++)
@@ -1606,6 +1612,24 @@ try
         Check(true, "Accept atomic initialization readiness signal for the expected process");
         File.Delete(Path.Combine(testDirectory, "ready"));
     }
+    bool forceCloseOffered = false;
+    Reject<OperationCanceledException>(() => UpdateInstaller.WaitForParentExit(
+        Environment.ProcessId, Environment.ProcessPath!, TimeSpan.Zero, () =>
+        {
+            forceCloseOffered = true;
+            return false;
+        }), "Cancel update when user declines force-closing the app");
+    Check(forceCloseOffered, "Offer force-close after graceful app exit times out");
+    string testHost = Environment.ProcessPath!;
+    var childStart = new ProcessStartInfo(testHost) { UseShellExecute = false };
+    if (Path.GetFileNameWithoutExtension(testHost).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        childStart.ArgumentList.Add(System.Reflection.Assembly.GetExecutingAssembly().Location);
+    childStart.ArgumentList.Add("--update-wait-test");
+    using (var child = Process.Start(childStart) ?? throw new InvalidOperationException("Could not start update test child."))
+    {
+        UpdateInstaller.WaitForParentExit(child.Id, testHost, TimeSpan.Zero, () => true);
+        Check(child.HasExited, "Force-close only the approved update parent process");
+    }
     string target = Path.Combine(testDirectory, "installed.exe");
     string backup = target + ".update-backup";
     File.WriteAllText(target, "old");
@@ -1622,10 +1646,16 @@ try
             "Locked installation fails instead of corrupting existing executable");
     Check(File.ReadAllText(target) == "old" && !File.Exists(target + ".update-new"),
         "Failed replacement leaves original executable and cleans adjacent file");
+    string previousBackup = backup + "." + Guid.NewGuid().ToString("N");
+    string currentBackup = backup + "." + Path.GetFileName(testDirectory);
+    File.WriteAllText(backup, "legacy backup");
+    File.WriteAllText(previousBackup, "previous backup");
     Reject<System.ComponentModel.Win32Exception>(() => UpdateInstaller.Apply(int.MaxValue, target, testDirectory),
         "Restarting an invalid executable fails explicitly");
-    Check(File.ReadAllText(target) == "old" && !File.Exists(backup),
-        "Failed process restart rolls back the previous executable");
+    Check(File.ReadAllText(target) == "old" && !File.Exists(currentBackup),
+        "Failed process restart rolls back this update's executable");
+    Check(File.ReadAllText(backup) == "legacy backup" && File.ReadAllText(previousBackup) == "previous backup",
+        "Rollback preserves legacy and earlier update backups");
     string crashTarget = Path.Combine(AppContext.BaseDirectory, "crash-test-" + Guid.NewGuid().ToString("N") + ".exe");
     try
     {
