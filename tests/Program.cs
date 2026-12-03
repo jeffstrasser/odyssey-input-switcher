@@ -7,8 +7,9 @@ using System.Text;
 using System.Text.Json;
 using ConnectedDisplayInputSelector;
 
-if (args.Length == 1 && args[0] == "--update-wait-test")
+if (args.Length == 2 && args[0] == "--update-wait-test")
 {
+    File.WriteAllText(args[1], "ready");
     Thread.Sleep(TimeSpan.FromMinutes(5));
     return;
 }
@@ -1826,10 +1827,28 @@ try
     if (Path.GetFileNameWithoutExtension(testHost).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
         childStart.ArgumentList.Add(System.Reflection.Assembly.GetExecutingAssembly().Location);
     childStart.ArgumentList.Add("--update-wait-test");
+    string childReady = Path.Combine(testDirectory, "force-close-child-ready");
+    childStart.ArgumentList.Add(childReady);
     using (var child = Process.Start(childStart) ?? throw new InvalidOperationException("Could not start update test child."))
     {
-        UpdateInstaller.WaitForParentExit(child.Id, testHost, TimeSpan.Zero, () => true);
-        Check(child.HasExited, "Force-close only the approved update parent process");
+        try
+        {
+            var deadline = Stopwatch.StartNew();
+            while (!File.Exists(childReady) && !child.HasExited && deadline.Elapsed < TimeSpan.FromSeconds(30))
+                Thread.Sleep(50);
+            if (!File.Exists(childReady))
+                throw new InvalidOperationException("Update test child did not initialize.");
+            UpdateInstaller.WaitForParentExit(child.Id, testHost, TimeSpan.Zero, () => true);
+            Check(child.HasExited, "Force-close only the approved update parent process");
+        }
+        finally
+        {
+            if (!child.HasExited)
+            {
+                child.Kill();
+                child.WaitForExit();
+            }
+        }
     }
     string target = Path.Combine(testDirectory, "installed.exe");
     string backup = target + ".update-backup";
